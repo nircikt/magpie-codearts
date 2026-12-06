@@ -8,6 +8,7 @@
 
 import { credentialOf, credentialFromTokenResponse, refreshCredential, accountIdentityOf, persistCredential, sessionIdsOf } from "./src/auth.mjs"
 import { readUsage, clearUsageCache } from "./src/usage.mjs"
+import { CHAT_API_BASE } from "./src/api.mjs"
 import { readBuiltinModels } from "./src/api.mjs"
 import { reshapeChatBody, sendChat } from "./src/chat.mjs"
 import { staticModels, toModelEntry, CATALOG } from "./src/models.mjs"
@@ -126,7 +127,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
 
       async loader(getAuth) {
         return {
-          baseURL: "",
+          baseURL: CHAT_API_BASE,
           apiKey: "codearts",
           async fetch(input, init = {}) {
             const auth = await getAuth()
@@ -157,7 +158,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               const ids = await sessionIdsOf(useCred)
               body._chatId = ids.chatId
               body._sessionId = ids.sessionId
-              return sendChat({ cred: useCred, body, callerStream, model: parsed?.model })
+              const target = (req?.url ?? (typeof input === "string" ? input : String(input ?? ""))) || `${CHAT_API_BASE}/chat/completions`
+              return sendChat({ cred: useCred, body, callerStream, model: parsed?.model, url: target })
             }
 
             let res

@@ -118,8 +118,7 @@ const ERROR_HINTS = {
  * 发一次聊天：签名 → 带会话头上游 → 返回流（或折算后的 JSON）。
  * `callerStream` 由调用方是否要流式决定。
  */
-export async function sendChat({ cred, body, callerStream, model, fetcher = fetch }) {
-  const url = `${CHAT_API_BASE}/chat/completions`
+export async function sendChat({ cred, body, callerStream, model, url = `${CHAT_API_BASE}/chat/completions`, fetcher = fetch }) {
   const payload = utf8(JSON.stringify(body))
   const signed = await signRequestHuawei(cred.access_key_id, cred.secret_access_key, cred.security_token, "POST", url, payload)
   const headers = new Headers()
