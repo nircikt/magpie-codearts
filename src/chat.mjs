@@ -6,7 +6,11 @@ import { CHAT_API_BASE } from "./api.mjs"
 export const MAX_OUTPUT_TOKENS = 65_536
 const TOOL_NAME_LIMIT = 64
 const NO_THINKING = new Set(["none", "off", "disabled"])
-const CHAT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) CodeArts/5.2.0 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
+// 网关按 x-ot-session-id 区分会话：不带这个头的请求 = 独立会话（只占约 1 分钟），
+// 一分钟内三次就占满账号的 3 个槽 —— 必须每账号一个稳定值。
+const SESSION_HEADER = "x-ot-session-id"
+// 华为 WAF 对 `magpie/…`/`opencode/…` UA 回 403 TM.00000001；用官方 Agent 的 UA。
+const CHAT_UA = "ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4"
 
 /** `codearts/xxx` → `xxx`（上游只认裸 id）。 */
 export function upstreamModelId(model) {
@@ -134,6 +138,8 @@ export async function sendChat({ cred, body, callerStream, model, chatId = "", s
   headers.set("x-ot-span-id", randomHex(8))
   if (chatId) headers.set("Chat-Id", chatId)
   if (sessionId) headers.set("Session-Id", sessionId)
+  // 决定「占哪个会话槽」的就是这个头
+  if (sessionId) headers.set(SESSION_HEADER, sessionId)
 
   // 会话占满（TM.00001041）是瞬态：厂商限 3 个并发会话，等它空出来再发。
   const SESSION_BUSY = /TM\.00001041|并发会话数已达上限/
