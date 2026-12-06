@@ -1,0 +1,127 @@
+// src/api.mjs —— CodeArts 上游端点与签名请求（自研实现）
+import { utf8 } from "./util.mjs"
+import { signRequestHuawei } from "./sign.mjs"
+
+export const SNAP_HOST = "https://snap-access.cn-north-4.myhuaweicloud.com"
+export const CHAT_API_BASE = `${SNAP_HOST}/api/v2`
+export const STATS_URL = `${SNAP_HOST}/snap-manager/v1/statistics/plugin`
+export const MODEL_BUILTIN_URL = `${SNAP_HOST}/v1/model/builtin`
+export const CREDIT_PAGE_URL = `${SNAP_HOST}/snap-manager/v1/package/credit/page`
+export const CREDIT_OVERVIEW_URL = `${SNAP_HOST}/v1/ops/credit/overview`
+export const creditCampaignUrl = (id) => `${SNAP_HOST}/v1/ops/credit/campaign/${encodeURIComponent(id)}?pageNum=1&pageSize=100`
+
+const TIMEOUT_MS = 20_000
+const SNAP_EXTRA = { lang: "en" }
+
+/** 签名并发送一个请求；返回 {status, ok, text, json}。 */
+export async function signedRequest(cred, method, url, body, { extraHeaders, timeoutMs = TIMEOUT_MS } = {}) {
+  const payload = body === undefined ? new Uint8Array() : utf8(typeof body === "string" ? body : JSON.stringify(body))
+  const headers = await signRequestHuawei(
+    cred.access_key_id,
+    cred.secret_access_key,
+    cred.security_token,
+    method,
+    url,
+    payload,
+    extraHeaders,
+  )
+  const out = new Headers()
+  headers.forEach((v, k) => {
+    if (k !== "host") out.set(k, v)
+  })
+  for (const [k, v] of Object.entries(SNAP_EXTRA)) out.set(k, v)
+  const res = await fetch(url, {
+    method,
+    headers: out,
+    ...(payload.length ? { body: payload } : {}),
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const text = await res.text().catch(() => "")
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    json = null
+  }
+  return { status: res.status, ok: res.ok, text, json }
+}
+
+/** 读用量统计（metrics 数组），失败给 null。 */
+export async function readStats(cred) {
+  try {
+    const r = await signedRequest(cred, "GET", STATS_URL)
+    if (!r.ok || !r.json) return null
+    const list = Array.isArray(r.json.metrics) ? r.json.metrics : []
+    const map = new Map()
+    for (const m of list) {
+      if (m && typeof m.name === "string") {
+        map.set(m.name, { value: Number(m.value), tokens: Number(m.usage_token_num) || 0 })
+      }
+    }
+    return map
+  } catch {
+    return null
+  }
+}
+
+const PACKAGE_METRICS = {
+  basic: "usageBasicPackageCredit",
+  ondemand: "usageOnDemandPackageCredit",
+  bonus: "usageBonusPackageCredit",
+}
+
+/** 读积分批次（包 + 活动），失败给 undefined。 */
+export async function readCreditBatches(cred) {
+  const batches = []
+  let reached = false
+  for (const query of [{ packageType: "basic" }, { packageType: "ondemand" }, { packageType: "bonus" }]) {
+    try {
+      const r = await signedRequest(cred, "POST", CREDIT_PAGE_URL, query)
+      const list = Array.isArray(r.json?.data?.list) ? r.json.data.list : Array.isArray(r.json?.list) ? r.json.list : []
+      if (!r.ok || !list.length) continue
+      reached = true
+      for (const p of list) {
+        const metric = PACKAGE_METRICS[p?.packageType]
+        if (!metric) continue
+        const amount = Number(p?.creditAmount) || 0
+        batches.push({
+          metric,
+          amount,
+          left: Math.max(0, amount - (Number(p?.creditUsed) || 0)),
+          expiresAt: parseVendorDate(p?.expiredTime),
+        })
+      }
+    } catch {
+      // 单页失败不影响其余
+    }
+  }
+  if (!reached) return undefined
+  return batches
+}
+
+/** 厂商日期（`2026-12-30 23:59:59` 之类）→ epoch ms，解析不了给 0。 */
+export function parseVendorDate(value) {
+  if (typeof value !== "string" || !value.trim()) return 0
+  const s = value.trim().replace(" ", "T")
+  const ms = Date.parse(/T\d{2}:\d{2}$/.test(s) ? `${s}:00` : s)
+  return Number.isFinite(ms) ? ms : 0
+}
+
+/** 模型内置目录（账号自己的），解析失败给 null。 */
+export async function readBuiltinModels(cred) {
+  try {
+    const r = await signedRequest(cred, "GET", MODEL_BUILTIN_URL, undefined, { extraHeaders: { "content-type": "application/json" } })
+    if (!r.ok || !r.json) return null
+    const rows = Array.isArray(r.json.models) ? r.json.models : Array.isArray(r.json.data?.models) ? r.json.data.models : []
+    if (!rows.length) return null
+    return rows
+      .map((m) => ({
+        id: String(m?.modelId ?? m?.model_id ?? m?.id ?? "").trim(),
+        name: String(m?.modelName ?? m?.name ?? "").trim(),
+      }))
+      .filter((m) => m.id)
+  } catch {
+    return null
+  }
+}

@@ -1,0 +1,44 @@
+# magpie-codearts
+
+Huawei Cloud **CodeArts**（华为云 CodeArts 智能体模型）的 magpie / OpenCode 供应商插件 —— **自研独立实现**，不依赖上游插件。
+
+## 功能
+
+| 能力 | 说明 |
+|---|---|
+| **华为云 OAuth 登录** | 浏览器授权（PKCE + DPoP + STS 换凭据），授权后自动写回账号 |
+| **粘贴凭据登录** | 直接粘贴 `{"access_key_id":…,"secret_access_key":…,"security_token":…}`（兼容含 `refresh_token` 的完整 JSON） |
+| **签名聊天转发** | 华为云 SDK-HMAC-SHA256 签名；请求改写（模型去前缀、思考开关、`max_tokens` 钳 65536、**强制流式**——CodeArts 只对流式回答计费）；SSE 直通，非流式调用方自动折算 `chat.completion` |
+| **模型目录** | 内置 8 个模型 + 登录后读账号自己的 `/v1/model/builtin` 目录 |
+| **积分用量** | 统计接口读数（可用积分、各积分池）+ `usage()` 卡片窗口 |
+| **自动续期** | STS `refresh_token` 换新凭据，401 时自动刷新并重试一次 |
+
+## 安装
+
+```bash
+magpie plugin add github:nircikt/magpie-codearts
+magpie provider on codearts
+```
+
+## 登录
+
+1. **浏览器登录**：点登录后打开华为云授权页，完成授权自动回写（4 分钟有效）。
+2. **粘贴凭据**：把 CodeArts 客户端/旧插件里的凭据 JSON 粘进来。
+
+## 协议要点（厂商协议事实）
+
+- 聊天：`POST https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions`
+- STS：`https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens`（`client_id=codearts-agent`，PKCE + DPoP）
+- 统计：`GET /snap-manager/v1/statistics/plugin`（`usageTotalPackageCredit` 等）
+- 签名：`SDK-HMAC-SHA256`（`x-sdk-date` / `x-sdk-content-sha256` / `x-security-token` 参与规范请求）
+- 计费：**只对流式回答计费**（非流式 200 返回 token 但不扣积分），所以插件一律发 `stream: true`
+
+## 开发
+
+```bash
+node --test          # 单测（签名 / 请求改写 / SSE 折叠 / 凭据）
+```
+
+## 许可
+
+MIT。华为云 / CodeArts 商标归其权利人所有，本插件与华为无官方关联。
