@@ -156,10 +156,16 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               const { body } = reshaped
               // 会话头：同一账号跨进程/刷新稳定（厂商有 3 会话上限）
               const ids = await sessionIdsOf(useCred)
-              body._chatId = ids.chatId
-              body._sessionId = ids.sessionId
               const target = (req?.url ?? (typeof input === "string" ? input : String(input ?? ""))) || `${CHAT_API_BASE}/chat/completions`
-              return sendChat({ cred: useCred, body, callerStream, model: parsed?.model, url: target })
+              return sendChat({
+                cred: useCred,
+                body,
+                callerStream,
+                model: parsed?.model,
+                url: target,
+                chatId: ids.chatId,
+                sessionId: ids.sessionId,
+              })
             }
 
             let res
