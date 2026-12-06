@@ -1,5 +1,5 @@
 // src/chat.mjs —— 聊天请求改写 + 签名转发 + SSE 折叠（自研实现）
-import { utf8, randomHex } from "./util.mjs"
+import { utf8, randomHex, sleep } from "./util.mjs"
 import { signRequestHuawei } from "./sign.mjs"
 import { CHAT_API_BASE } from "./api.mjs"
 
