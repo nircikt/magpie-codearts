@@ -90,8 +90,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         {
           key: "thinking",
           label: "默认开启思考",
-          description: "（默认开）请求里没写 reasoning_effort 时注入 thinking: enabled；关掉则交给模型默认。",
-          default: true,
+          description: "（默认关）打开后请求里没写 reasoning_effort 时注入 thinking: enabled；思考 token 计入输出、会多花积分。",
+          default: false,
         },
       ],
       refreshLead: REFRESH_LEAD_MS,
@@ -146,7 +146,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               parsed = null
             }
             const callerStream = parsed?.stream === true
-            const thinking = option("thinking") !== false
+            // 默认不注入思考：思考 token 计入输出、小 max_tokens 时会吞掉正文（并多花积分）。\n            const thinking = option("thinking") === true
             const reshaped = reshapeChatBody(parsed, { thinking })
             if (!reshaped) {
               return Response.json({ error: { message: "CodeArts 只接受 chat/completions 请求体" } }, { status: 400 })
