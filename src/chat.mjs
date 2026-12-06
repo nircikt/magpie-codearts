@@ -118,7 +118,8 @@ const ERROR_HINTS = {
  * 发一次聊天：签名 → 带会话头上游 → 返回流（或折算后的 JSON）。
  * `callerStream` 由调用方是否要流式决定。
  */
-export async function sendChat({ cred, body, callerStream, model, url = `${CHAT_API_BASE}/chat/completions`, fetcher = fetch }) {
+export async function sendChat({ cred, body, callerStream, model, chatId = "", sessionId = "", url = `${CHAT_API_BASE}/chat/completions`, fetcher = fetch, retryBaseMs = 2_000 }) {
+  // 只序列化一次：签名与发送必须是同一串字节，否则 x-sdk-content-sha256 对不上
   const payload = utf8(JSON.stringify(body))
   const signed = await signRequestHuawei(cred.access_key_id, cred.secret_access_key, cred.security_token, "POST", url, payload)
   const headers = new Headers()
@@ -131,12 +132,19 @@ export async function sendChat({ cred, body, callerStream, model, url = `${CHAT_
   headers.set("x-snap-traceid", randomHex(16))
   headers.set("x-ot-trace-id", randomHex(16))
   headers.set("x-ot-span-id", randomHex(8))
-  headers.set("Chat-Id", body?._chatId ?? randomHex(8))
-  headers.set("Session-Id", body?._sessionId ?? "")
-  delete body._chatId
-  delete body._sessionId
+  if (chatId) headers.set("Chat-Id", chatId)
+  if (sessionId) headers.set("Session-Id", sessionId)
 
-  const res = await fetcher(url, { method: "POST", headers, body: utf8(JSON.stringify(body)), redirect: "error" })
+  // 会话占满（TM.00001041）是瞬态：厂商限 3 个并发会话，等它空出来再发。
+  const SESSION_BUSY = /TM\.00001041|并发会话数已达上限/
+  let res
+  for (let attempt = 0; ; attempt++) {
+    res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error" })
+    if (res.ok || attempt >= 5) break
+    const text = await res.clone().text().catch(() => "")
+    if (!SESSION_BUSY.test(text)) break
+    await sleep(Math.min(15_000, retryBaseMs * 2 ** attempt))
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => "")
