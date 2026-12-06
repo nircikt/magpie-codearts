@@ -24,14 +24,14 @@ test("reshapeChatBody：thinking 注入 / 关闭 / 显式 none", () => {
   const base = { model: "codearts/GLM-5.2", messages: [{ role: "user", content: "hi" }] }
   const a = reshapeChatBody(base, { thinking: true })
   assert.equal(a.body.model, "GLM-5.2")
-  assert.equal(a.body.thinking, "enabled")
+  assert.deepEqual(a.body.thinking, { type: "enabled" })
   assert.equal(a.body.stream, true, "必须强制流式（非流式不扣积分）")
 
   const b = reshapeChatBody(base, { thinking: false })
-  assert.equal(b.body.thinking, undefined)
+  assert.deepEqual(b.body.thinking, { type: "disabled" }, "显式关思考（省 token）")
 
   const c = reshapeChatBody({ ...base, reasoning_effort: "none" }, { thinking: true })
-  assert.equal(c.body.thinking, "disabled")
+  assert.deepEqual(c.body.thinking, { type: "disabled" })
   assert.equal(c.body.reasoning_effort, undefined)
 })
 

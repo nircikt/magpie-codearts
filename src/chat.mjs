@@ -36,10 +36,11 @@ export function reshapeChatBody(parsed, { thinking = true } = {}) {
   if (spoken) {
     if (NO_THINKING.has(spoken)) {
       delete body.reasoning_effort
-      if (body.thinking === undefined) body.thinking = "disabled"
+      if (body.thinking === undefined) body.thinking = { type: "disabled" }
     }
-  } else if (thinking && body.thinking === undefined) {
-    body.thinking = "enabled"
+  } else if (body.thinking === undefined) {
+    // 网关认的是对象形状 {type:"enabled"|"disabled"}；字符串会被拒
+    body.thinking = thinking ? { type: "enabled" } : { type: "disabled" }
   }
 
   for (const k of ["max_tokens", "max_completion_tokens"]) {
