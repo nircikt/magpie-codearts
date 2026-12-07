@@ -27,6 +27,40 @@ const CALLBACK_PORT_TRIES = 20
 const PENDING_FILE = () =>
   join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), "codearts-oauth-pending.json")
 
+/** 把一次成功的 OAuth 凭据直接写进 magpie 账号槽（不依赖 magpie 调 callback）。
+ *  magpie GUI 登录流程中插件实例会被重建，callback 可能永远不被调用；
+ *  回调服务器拿到 token 后自己落盘，才是可靠的写入路径。 */
+export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, providerId = "codearts") {
+  const dir = join(homedir(), ".config", "magpie")
+  const authPath = join(dir, "plugin-auth.json")
+  const c = token?.credentials
+  if (!c?.access_key_id || !c?.secret_access_key) return null
+  const cred = {
+    access_key_id: c.access_key_id,
+    secret_access_key: c.secret_access_key,
+    security_token: c.security_token,
+    expires_at: c.expiration,
+    refresh_token: token.refresh_token,
+    code_verifier: codeVerifier,
+    dpop_private_key_jwk: privateKeyJwk,
+    session_id: c.access_key_id.slice(0, 16),
+  }
+  const auth = JSON.parse(readFileSync(authPath, "utf8"))
+  const old = JSON.parse(auth[providerId]?.access ?? "{}")
+  const same = old.access_key_id === c.access_key_id
+  const key = same ? providerId : `${providerId}#${c.access_key_id.slice(-8)}`
+  auth[key] = {
+    type: "oauth",
+    access: JSON.stringify(cred),
+    refresh: String(cred.refresh_token ?? ""),
+    expires: Date.parse(c.expiration) || Date.now() + 3600_000,
+    accountId: c.access_key_id.slice(0, 16),
+    uid: c.access_key_id.slice(0, 16),
+  }
+  writeFileSync(authPath, JSON.stringify(auth, null, 2))
+  return key
+}
+
 /** 回调拿到的凭据落盘：magpie 登录时插件实例会重建，内存 promise 不可靠。 */
 export function writePendingOAuth(token, keyPair, codeVerifier, port) {
   try {
@@ -37,6 +71,7 @@ export function writePendingOAuth(token, keyPair, codeVerifier, port) {
       port,
       at: Date.now(),
     }), { mode: 0o600 })
+    persistOAuthCredential(token, codeVerifier, keyPair.privateKeyJwk, "codearts")
   } catch {
     // 写失败不影响正常流程（内存 promise 仍在）
   }

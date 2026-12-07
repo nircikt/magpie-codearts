@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.3.0 — 2026-12-07
+
+**去掉独立 OfficeAce provider：只保留 CodeArts 一张卡 + 内部两个功能**
+
+- index.mjs 只导出 CodeArtsPlugin 一个工厂，opencode.mjs 只重导出 CodeArtsAuthPlugin
+- OfficeAce 模型以 officeace- 前缀留在 CodeArts 卡内，积分窗口合并显示，loader 路由到 MaaS
+- OAuth 凭据只写 codearts 账号槽，不再写 officeace 槽
+- 测试 24 例全绿
+
+
 ## 0.2.6 — 2026-12-07
 
 **修复新增账号登录：凭据落盘避免 promise 丢失**

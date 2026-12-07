@@ -3,7 +3,7 @@ import test from "node:test"
 
 import { signV11 } from "../src/v11.mjs"
 import { officeAceCredentialOf, OA_FALLBACK_MODELS, OA_UNAVAILABLE_IDS } from "../src/officeace.mjs"
-import { CodeArtsPlugin, OfficeAcePlugin } from "../index.mjs"
+import { CodeArtsPlugin } from "../index.mjs"
 
 test("V11 签名：Authorization 含派生 scope 与必带头", () => {
   const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
@@ -29,14 +29,7 @@ test("officeAceCredentialOf：新旧字段都认，缺三元组给 null", () => 
   assert.equal(officeAceCredentialOf({ type: "success", access: "{}" }), null)
 })
 
-test("一个包两个工厂：CodeArts 卡片 + OfficeAce 卡片", async () => {
-  const oa = await OfficeAcePlugin({})
-  assert.equal(oa.auth.provider, "officeace")
-  assert.equal(oa.provider.id, "officeace")
-  const oaCfg = { provider: {} }
-  oa.config(oaCfg)
-  assert.ok(Object.keys(oaCfg.provider.officeace.models).length >= 9)
-})
+
 test("CodeArts 插件内部也带 officeace- 前缀模型（可选路由）", async () => {
   const p = await CodeArtsPlugin({})
   assert.equal(p.auth.provider, "codearts")
