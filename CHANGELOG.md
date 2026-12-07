@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.3.1 — 2026-12-07
+
+**修复官网活动读取（此前签到一直空跑）**
+
+- 活动列表 `/v1/ops/delivery` 需要 Agent-Type: PromptCenter / X-Language: zh-cn 参与签名，
+  且 extra 头必须 lowercase 才能通过服务端校验（此前 400 TM.00001001 → 401 APIG.0301 → 200）
+- 响应数据在 `data.items`（此前只读顶层 items，永远为空）
+- 签到改为领所有 `claimable=true` 的活动（每日签到 + 一次性福利），不再只限 USER_LOGIN/标题含签到
+- 实测当前账号 3 个活动：每日签到已 CONFIRMED、两个学生福利需认证，均正确跳过
+
+
 ## 0.3.0 — 2026-12-07
 
 **去掉独立 OfficeAce provider：只保留 CodeArts 一张卡 + 内部两个功能**

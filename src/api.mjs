@@ -22,7 +22,7 @@ export const OPS_CHANNEL = "IDE"
 export const DAILY_CHECKIN_TYPE = "USER_LOGIN"
 
 const TIMEOUT_MS = 20_000
-const SNAP_EXTRA = { lang: "en" }
+const SNAP_EXTRA = { "Agent-Type": "PromptCenter", "X-Language": "zh-cn", lang: "en" }
 
 /** 签名并发送一个请求；返回 {status, ok, text, json}。 */
 export async function signedRequest(cred, method, url, body, { extraHeaders, timeoutMs = TIMEOUT_MS } = {}) {
@@ -34,13 +34,12 @@ export async function signedRequest(cred, method, url, body, { extraHeaders, tim
     method,
     url,
     payload,
-    extraHeaders,
+    { ...SNAP_EXTRA, ...(extraHeaders ?? {}) },
   )
   const out = new Headers()
   headers.forEach((v, k) => {
     if (k !== "host") out.set(k, v)
   })
-  for (const [k, v] of Object.entries(SNAP_EXTRA)) out.set(k, v)
   const res = await fetch(url, {
     method,
     headers: out,

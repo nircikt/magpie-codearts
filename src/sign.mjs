@@ -41,7 +41,7 @@ export async function signRequestHuawei(ak, sk, securityToken, method, urlStr, b
   headers.set("x-sdk-date", stamp)
   headers.set("x-sdk-content-sha256", payloadHash)
   if (securityToken) headers.set("x-security-token", securityToken)
-  if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v)
+  if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers.set(k.toLowerCase(), v)
   if (String(method).toUpperCase() !== "GET") headers.set("content-type", "application/json")
 
   const canonical = buildCanonicalRequest(String(method).toUpperCase(), uri, query, headers, payloadHash)
