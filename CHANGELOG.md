@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.2.4 — 2026-12-07
+
+- OfficeAce 积分窗口修正：解析订阅接口的 skus[].quotas / bonus_skus（此前只读 buckets，窗口为空）
+- MaaS 凭据从订阅接口 model_infos 读取（比 CLAW 可靠），聊天显式关思考（reasoning 会吃掉小 max_tokens）
+- 实测：订阅读出 7 个窗口；bonus 每日领取 +50 成功；MaaS 聊天 200
+
+
 ## 0.2.3 — 2026-12-07
 
 - OfficeAce 卡片名简化为「OfficeAce」（去掉括号说明）

@@ -504,11 +504,26 @@ export const OfficeAcePlugin = async ({ client } = {}) => {
               return Response.json({ error: { message: "OfficeAce 未登录：先完成华为云登录或粘贴凭据" } }, { status: 401, headers: { "X-Magpie-Sign-In": "expired" } })
             }
             cred = await withMaas(cred)
+            // 订阅接口带最新 MaaS 凭据（CLAW 的 appKey 可能已轮换），用它覆盖
+            try {
+              const sub = await officeAceUsage(cred)
+              if (sub?.maas?.model_app_key) cred = { ...cred, ...sub.maas }
+            } catch {
+              // 不影响主流程
+            }
             if (!cred.model_app_key) {
               return Response.json({ error: { message: "OfficeAce：该账号未开通 MaaS（无 appKey）", type: "provider_error" } }, { status: 403 })
             }
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.text()
+            try {
+              const p = JSON.parse(bodyText)
+              if (p.model) p.model = String(p.model).replace(/^officeace\//, "")
+              if (p.thinking === undefined) p.thinking = { type: "disabled" }
+              bodyText = JSON.stringify(p)
+            } catch {
+              // 非 JSON 原样发
+            }
             const url = req?.url ?? (typeof input === "string" ? input : String(input ?? ""))
             const signal = init?.signal ?? req?.signal ?? undefined
             const send = (c) => maasChat(c, bodyText, { url, signal })

@@ -195,11 +195,41 @@ export async function officeAceUsage(cred) {
     if (!Number.isFinite(amount)) continue
     push(String(b?.name ?? b?.type ?? "积分池"), Number(b?.usedPercent), amount, Number(b?.total ?? b?.limit))
   }
+  // 厂商实际形状：skus[].quotas[]（功能次数）与 bonus_skus[]（积分/奖励）
+  const quotas = (Array.isArray(sub?.skus) ? sub.skus : []).flatMap((s) =>
+    (Array.isArray(s?.quotas) ? s.quotas : []).map((q) => ({ ...q, skuName: s?.sku_name })),
+  )
+  for (const q of quotas) {
+    const limit = Number(q?.sku_value ?? q?.total)
+    const used = Number(q?.current_value ?? 0)
+    if (!Number.isFinite(limit)) continue
+    const date = String(q?.expired_time ?? "").slice(0, 10)
+    const key = String(q?.sku_attr_code ?? "quota")
+    push(`${q.skuName ? q.skuName + " · " : ""}${key}${date ? `（${date} 到期）` : ""}`,
+      limit > 0 ? (used / limit) * 100 : 0, Math.max(0, limit - used), limit, "次")
+  }
+  for (const b of Array.isArray(sub?.bonus_skus) ? sub.bonus_skus : []) {
+    const points = Number(b?.points)
+    const current = Number(b?.current_value ?? 0)
+    if (!Number.isFinite(points)) continue
+    push(`${b?.activity_name ?? "奖励"}（${b?.status === "SUBSCRIBED" ? "已订阅" : "未领"}）`,
+      0, Math.max(0, points - current), points, "积分")
+  }
+  // 订阅接口同时带 MaaS 凭据（比 CLAW 更可靠），交给调用方写回
+  const mi = Array.isArray(sub?.model_infos) ? sub.model_infos[0] : null
+  const maas = mi?.model_auth_info
+    ? {
+        model_app_key: String(mi.model_auth_info.model_app_key ?? ""),
+        model_app_secret: String(mi.model_auth_info.model_app_secret ?? ""),
+        maas_base_url: String(mi.model_api_url_base ?? ""),
+      }
+    : null
   return {
-    plan: "OfficeAce",
+    plan: sub?.subscribe_status === "SUBSCRIBED" ? "OfficeAce 体验版" : "OfficeAce",
     ...(Number.isFinite(total) ? { balance: `${total} 积分` } : {}),
     windows,
     signIn: "kept",
+    ...(maas ? { maas } : {}),
   }
 }
 
