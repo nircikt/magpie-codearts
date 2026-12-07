@@ -158,7 +158,8 @@ export async function sendChat({ cred, body, callerStream, model, chatId = "", s
     const hint = ERROR_HINTS[res.status] ?? `CodeArts 上游错误 HTTP ${res.status}`
     const message = `${hint}${text ? `：${text.slice(0, 200)}` : ""}`
     const error = Object.assign(new Error(message), { status: res.status })
-    if (res.status === 401) error.signIn = "expired"
+    // STS 临时凭据过期是 HTTP 400 APIG.0602（不是 401），也要触发续期
+    if (res.status === 401 || /APIG\.0602|security token has expired/i.test(text)) error.signIn = "expired"
     throw error
   }
 

@@ -173,7 +173,10 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
             try {
               res = await send(cred)
             } catch (e) {
-              if (e?.signIn === "expired" || e?.status === 401) {
+              // 过期判据：401，或 STS 临时凭据过期（400 APIG.0602，见 chat.mjs）
+              const expiredToken =
+                e?.signIn === "expired" || e?.status === 401 || /APIG\.0602|security token has expired/i.test(String(e?.message))
+              if (expiredToken) {
                 try {
                   const next = await refreshCredential(cred)
                   await persistCredential(client, recordOf(next), PROVIDER)
