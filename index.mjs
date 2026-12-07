@@ -220,23 +220,17 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
             if (typeof parsed?.model === "string" && parsed.model.startsWith("officeace-")) {
               const modelId = parsed.model.slice("officeace-".length)
               parsed.model = modelId
+              // 强制思考模型不接受 disabled，用 low 档省 token
+              if (parsed.reasoning_effort === undefined) parsed.reasoning_effort = "low"
+              if (parsed.thinking === undefined) parsed.thinking = { type: "enabled" }
               const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
               const oaCred = oaCred0 ? await withMaas(oaCred0) : null
               if (!oaCred?.model_app_key) {
                 return Response.json({ error: { message: "OfficeAce 未登录或未开通 MaaS：请到 CodeArts 卡片重新登录", type: "provider_error" } }, { status: 403 })
               }
-              const target = (req?.url ?? (typeof input === "string" ? input : String(input ?? ""))) || `${maasBase(oaCred)}/v2/chat/completions`
+              // MaaS 端点是固定上游，不能用 magpie 传进来的虚拟 URL
+              const target = `${maasBase(oaCred)}/v2/chat/completions`
               let oaRes = await maasChat(oaCred, JSON.stringify(parsed), { url: target, signal: init?.signal ?? req?.signal })
-              if (!oaRes.ok) {
-                try {
-                  const next = await withMaas(await refreshCredential(oaCred))
-                  if (next.model_app_key !== oaCred.model_app_key) {
-                    oaRes = await maasChat(next, JSON.stringify(parsed), { url: target, signal: init?.signal ?? req?.signal })
-                  }
-                } catch {
-                  // 续期失败：把原响应交回宿主
-                }
-              }
               return oaRes
             }
 
