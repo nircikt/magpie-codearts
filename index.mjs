@@ -116,20 +116,30 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
           type: "oauth",
           label: "华为云浏览器登录",
           async authorize() {
-            const flow = await startOAuthFlow({ station: STATIONS.mainland })
-            // 后台等回调：拿到凭据后写回账号，浏览器那边不用再点。
-            flow.done
-              .then(async ({ token, keyPair, codeVerifier }) => {
-                const cred = credentialFromTokenResponse(token, codeVerifier, keyPair)
-                await persistCredential(client, recordOf(cred), PROVIDER)
-                clearUsageCache()
-              })
-              .catch((e) => log("error", `CodeArts 登录失败：${e?.message ?? e}`))
+            const flow = await startOAuthFlow({ station: STATIONS.mainland, timeoutMs: 600_000 })
             return {
               url: flow.loginUrl,
               instructions:
-                "浏览器里用华为云账号完成授权，完成后回到 Magpie（窗口会自动关）。授权链接 4 分钟内有效。",
+                "浏览器里用华为云账号完成授权，完成后自动回到 Magpie（授权链接 10 分钟内有效）。",
               method: "auto",
+              async callback() {
+                try {
+                  const { token, keyPair, codeVerifier } = await flow.done
+                  const cred = credentialFromTokenResponse(token, codeVerifier, keyPair)
+                  const identity = accountIdentityOf(cred)
+                  clearUsageCache()
+                  return {
+                    type: "success",
+                    access: JSON.stringify(cred),
+                    refresh: String(cred.refresh_token ?? ""),
+                    expires: expiresMsOf(cred) || Date.now() + 3600_000,
+                    accountId: identity.id || undefined,
+                    ...(identity.id ? { uid: identity.id } : {}),
+                  }
+                } catch (e) {
+                  return { type: "failed", error: `CodeArts 登录未完成：${e?.message ?? e}` }
+                }
+              },
             }
           },
         },
