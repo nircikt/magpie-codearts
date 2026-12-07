@@ -524,9 +524,10 @@ export const OfficeAcePlugin = async ({ client } = {}) => {
             } catch {
               // 非 JSON 原样发
             }
-            const url = req?.url ?? (typeof input === "string" ? input : String(input ?? ""))
+            // 目标必须是 MaaS 上游，不能用 magpie 传进来的内部虚拟 URL
+            const target = `${maasBase(cred)}/v2/chat/completions`
             const signal = init?.signal ?? req?.signal ?? undefined
-            const send = (c) => maasChat(c, bodyText, { url, signal })
+            const send = (c) => maasChat(c, bodyText, { url: `${maasBase(c)}/v2/chat/completions`, signal })
 
             let res = await send(cred)
             if (res.status === 401 || res.status === 403) {
