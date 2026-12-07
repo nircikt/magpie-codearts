@@ -1,4 +1,6 @@
 // src/oauth.mjs —— 华为云 OAuth 登录（PKCE + DPoP + STS），自研实现
+// 关键：回调成功后必须 307 跳回 portal/login?login_succeed=true —— 华为云
+// 靠这个跳转完成 SSO 上下文；直接回 200 会让 magpie 判「sign-in failed」。
 import { createServer } from "node:http"
 import { randomHex } from "./util.mjs"
 import { generatePkcePair, generateDpopKeyPair } from "./crypto.mjs"
@@ -17,6 +19,8 @@ export const STATIONS = {
 const OAUTH_THEME = "2"
 const LOGIN_PLUGIN_NAME = "snap_AIIDE"
 const LOGIN_PLUGIN_VERSION = "5.2.0"
+const MIN_CALLBACK_PORT = 10000
+const CALLBACK_PORT_TRIES = 20
 
 /** 授权页 URL（参数与官方 IDE 一致）。 */
 export function buildAuthorizeUrl(port, pkce, ticketId, station = STATIONS.mainland) {
@@ -29,18 +33,48 @@ export function buildAuthorizeUrl(port, pkce, ticketId, station = STATIONS.mainl
   return `${station.login}&locale=${station.locale}&service=${encodeURIComponent(authorize)}`
 }
 
-const DONE_HTML = `<!doctype html><meta charset="utf-8"><title>CodeArts</title>
-<body style="font-family:system-ui;padding:40px;text-align:center">
-<h2>登录已收到</h2><p>可以关闭这个窗口，回到 Magpie。</p></body>`
+/** 授权完成后跳回的 URL（与官方 IDE 一致）。 */
+export function buildPortalResultUrl(ok, station = STATIONS.mainland) {
+  return `${station.portal}/login?login_succeed=${ok}&uri_scheme=${CLIENT_ID}&locale=${station.locale}`
+}
+
+function randomCallbackPort() {
+  return Math.floor(Math.random() * (65_536 - MIN_CALLBACK_PORT)) + MIN_CALLBACK_PORT
+}
+
+/** 监听 ≥10000 的回环端口（系统分配或随机）。 */
+function listenOnCallbackPort(server) {
+  return new Promise((resolve, reject) => {
+    let tries = 0
+    const tryListen = (port) => {
+      const failed = (e) => {
+        if (port !== 0 && e?.code === "EADDRINUSE" && ++tries < CALLBACK_PORT_TRIES) tryListen(randomCallbackPort())
+        else reject(e)
+      }
+      server.once("error", failed)
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", failed)
+        const address = server.address()
+        const assigned = typeof address === "object" && address ? address.port : 0
+        if (assigned >= MIN_CALLBACK_PORT) {
+          resolve(assigned)
+          return
+        }
+        server.close(() => tryListen(randomCallbackPort()))
+      })
+    }
+    tryListen(0)
+  })
+}
 
 /**
- * 起一次登录：随机空闲端口 + 回环回调，浏览器授权后拿 code 换 STS 凭据。
- * 返回 { port, loginUrl, done }；done 在拿到凭据后 resolve（含凭据对象）。
+ * 起一次登录：回环回调 + 307 跳回 portal，浏览器完成 SSO 后 STS 换凭据。
+ * 返回 { port, loginUrl, done, close }。
  */
-export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fetch, timeoutMs = 240_000 } = {}) {
+export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fetch, timeoutMs = 600_000 } = {}) {
   const pkce = await generatePkcePair()
   const keyPair = await generateDpopKeyPair()
-  const ticketId = randomHex(16)
+  const ticketId = randomHex(32)
 
   let settle
   const done = new Promise((resolve, reject) => {
@@ -49,34 +83,51 @@ export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fe
   let answered = false
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (url.pathname !== REDIRECT_PATH) {
-      res.writeHead(404).end("not found")
+    // 用原始 URL 判路径（不做 URL 规范化）
+    const raw = req.url ?? "/"
+    const query = raw.indexOf("?")
+    const path = query < 0 ? raw : raw.slice(0, query)
+    if (path !== REDIRECT_PATH) {
+      res.writeHead(404).end("Not found")
+      return
+    }
+    if (req.method !== "GET") {
+      res.writeHead(405, { Allow: "GET" }).end("Method not allowed")
       return
     }
     if (answered) {
-      res.writeHead(409).end("sign-in already completed")
-      return
-    }
-    const code = url.searchParams.get("code")
-    if (!code) {
-      res.writeHead(400).end("missing code")
+      res.writeHead(409).end("This sign-in is already being completed")
       return
     }
     answered = true
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(DONE_HTML)
-    exchangeAuthorizationCode(code, pkce.codeVerifier, server.address().port, keyPair, fetcher)
-      .then((token) => settle.resolve({ token, keyPair, codeVerifier: pkce.codeVerifier }))
-      .catch(settle.reject)
+    const url = new URL(raw, `http://127.0.0.1:${req.socket.localPort}`)
+    const code = url.searchParams.get("code")
+    if (!code) {
+      const said = url.searchParams.get("error_description") || url.searchParams.get("error") || "the callback came back without a code"
+      res.writeHead(307, { Location: buildPortalResultUrl(false, station) }).end()
+      settle.reject(new Error(`CodeArts 登录失败：${said}`))
+      return
+    }
+    const port = req.socket.localPort ?? 0
+    void exchangeAuthorizationCode(code, pkce.codeVerifier, port, keyPair, fetcher)
+      .then((token) => {
+        // 307 跳回 portal 完成 SSO —— 必须等浏览器拿到这个跳转
+        res.writeHead(307, { Location: buildPortalResultUrl(true, station) }).end()
+        settle.resolve({ token, keyPair, codeVerifier: pkce.codeVerifier })
+      })
+      .catch((error) => {
+        res.writeHead(307, { Location: buildPortalResultUrl(false, station) }).end()
+        settle.reject(error)
+      })
   })
 
-  const port = await new Promise((resolve, reject) => {
-    server.once("error", reject)
-    server.listen(0, "127.0.0.1", () => resolve(server.address().port))
-  })
-
+  const port = await listenOnCallbackPort(server)
   const timer = setTimeout(() => settle.reject(new Error(`CodeArts 登录超时（${Math.round(timeoutMs / 1000)} 秒未完成授权）`)), timeoutMs)
+  timer.unref?.()
+  let closed = false
   const close = () => {
+    if (closed) return
+    closed = true
     clearTimeout(timer)
     try {
       server.close()
@@ -84,7 +135,7 @@ export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fe
       // ignore
     }
   }
-  done.finally(close).catch(() => {})
+  done.catch(() => {}).finally(close)
 
-  return { port, loginUrl: buildAuthorizeUrl(port, pkce, ticketId, station), done }
+  return { port, loginUrl: buildAuthorizeUrl(port, pkce, ticketId, station), done, close }
 }

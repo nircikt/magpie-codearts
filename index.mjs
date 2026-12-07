@@ -158,7 +158,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               method: "auto",
               async callback() {
                 try {
-                  const { token, keyPair, codeVerifier } = await flow.done
+                  const outcome = await (flow.result ?? flow.done)
+                  const { token, keyPair, codeVerifier } = outcome
                   const cred = credentialFromTokenResponse(token, codeVerifier, keyPair)
                   const identity = accountIdentityOf(cred)
                   clearUsageCache()
@@ -468,7 +469,8 @@ export const OfficeAcePlugin = async ({ client } = {}) => {
               method: "auto",
               async callback() {
                 try {
-                  const { token, keyPair, codeVerifier } = await flow.done
+                  const outcome = await (flow.result ?? flow.done)
+                  const { token, keyPair, codeVerifier } = outcome
                   const base = credentialFromTokenResponse(token, codeVerifier, keyPair)
                   const cred = await withMaas(base)
                   const record = officeAceRecordOf(cred)

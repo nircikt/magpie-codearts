@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.2.5 — 2026-12-07
+
+**修复新增账号登录失败（the sign-in failed）**
+
+- 回调服务器按官方 IDE 协议重写：成功后 307 跳回 `portal/login?login_succeed=true`（此前回 200 HTML，
+  华为云 SSO 上下文没走完，magpie 判 sign-in failed）
+- 监听端口强制 ≥10000（官方 IDE 口径），失败重试 20 次
+- callback 兼容 flow.result / flow.done（防重复消费 promise）
+- 测试 +3（授权 URL / 国际站 / SSO 跳转）
+
+
 ## 0.2.4 — 2026-12-07
 
 - OfficeAce 积分窗口修正：解析订阅接口的 skus[].quotas / bonus_skus（此前只读 buckets，窗口为空）
