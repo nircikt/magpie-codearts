@@ -17,6 +17,11 @@ import { reshapeChatBody, sendChat } from "./src/chat.mjs"
 import { staticModels, toModelEntry, CATALOG } from "./src/models.mjs"
 import { startOAuthFlow, STATIONS } from "./src/oauth.mjs"
 import { makeLogger } from "./src/util.mjs"
+import {
+  OA_PROVIDER, OA_FALLBACK_MODELS, officeAceCredentialOf, officeAceRecordOf,
+  withMaas, officeAceUsage, officeAceBonusClaim, maasModels, maasChat,
+} from "./src/officeace.mjs"
+import { OA_ICON } from "./src/officeace-icon.mjs"
 
 export const PROVIDER = "codearts"
 export const PROVIDER_NAME = "CodeArts"
@@ -293,6 +298,168 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
           return out
         } catch {
           return base
+        }
+      },
+    },
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// OfficeAce（华为云 AgentArts / MaaS）—— 第二个 provider
+// 与 CodeArts 共用一次华为云 OAuth 登录，凭据写到 officeace 自己的账号槽。
+// ═══════════════════════════════════════════════════════════════════
+
+function oaModelEntry(m) {
+  return {
+    id: m.id,
+    name: m.name,
+    api: { id: m.id, url: "", npm: NPM },
+    status: "active",
+    limit: { context: m.context ?? 1_000_000, output: m.output ?? 128_000 },
+    tool_call: true,
+    reasoning: true,
+    attachment: false,
+    modalities: { input: ["text"], output: ["text"] },
+    capabilities: {
+      temperature: true,
+      reasoning: true,
+      toolcall: true,
+      attachment: false,
+      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+    },
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+  }
+}
+
+function oaFallbackModels() {
+  return Object.fromEntries(
+    Object.entries(OA_FALLBACK_MODELS).map(([id, def]) => [id, oaModelEntry({ id, ...def })]),
+  )
+}
+
+export const OfficeAcePlugin = async ({ client } = {}) => {
+  return {
+    config(config) {
+      config.provider ??= {}
+      config.provider[OA_PROVIDER] = {
+        name: "OfficeAce（华为云 AgentArts / MaaS）",
+        icon: OA_ICON,
+        npm: NPM,
+        api: "https://api.modelarts-maas.com/v2",
+        models: oaFallbackModels(),
+      }
+    },
+
+    auth: {
+      provider: OA_PROVIDER,
+      maxConcurrency: 3,
+      refreshLead: REFRESH_LEAD_MS,
+
+      methods: [
+        {
+          type: "oauth",
+          label: "华为云浏览器登录（OfficeAce）",
+          async authorize() {
+            const flow = await startOAuthFlow({ station: STATIONS.mainland, timeoutMs: 600_000 })
+            return {
+              url: flow.loginUrl,
+              instructions: "用同一个华为云账号登录；授权后自动读取 MaaS 凭据（CodeArts 卡片不用重复登录）。",
+              method: "auto",
+              async callback() {
+                try {
+                  const { token, keyPair, codeVerifier } = await flow.done
+                  const base = credentialFromTokenResponse(token, codeVerifier, keyPair)
+                  const cred = await withMaas(base)
+                  return { type: "success", ...officeAceRecordOf(cred) }
+                } catch (e) {
+                  return { type: "failed", error: `OfficeAce 登录未完成：${e?.message ?? e}` }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "api",
+          label: "粘贴凭据 JSON（OfficeAce）",
+          placeholder: '{"access":"…","secret":"…","securityToken":"…","modelAppKey":"…"}',
+        },
+      ],
+
+      async loader(getAuth) {
+        return {
+          baseURL: "https://api.modelarts-maas.com/v2",
+          apiKey: "officeace",
+          async fetch(input, init = {}) {
+            const req = input instanceof Request ? input : null
+            const auth = await getAuth()
+            let cred = officeAceCredentialOf(auth)
+            if (!cred) {
+              return Response.json({ error: { message: "OfficeAce 未登录：先完成华为云登录或粘贴凭据" } }, { status: 401, headers: { "X-Magpie-Sign-In": "expired" } })
+            }
+            cred = await withMaas(cred)
+            if (!cred.model_app_key) {
+              return Response.json({ error: { message: "OfficeAce：该账号未开通 MaaS（无 appKey）", type: "provider_error" } }, { status: 403 })
+            }
+            let bodyText = init?.body
+            if (bodyText === undefined && req) bodyText = await req.text()
+            const url = req?.url ?? (typeof input === "string" ? input : String(input ?? ""))
+            const signal = init?.signal ?? req?.signal ?? undefined
+            const send = (c) => maasChat(c, bodyText, { url, signal })
+
+            let res = await send(cred)
+            if (res.status === 401 || res.status === 403) {
+              const expired = /APIG\.0602|security token has expired/i.test(String(res.status))
+              try {
+                const next = await refreshCredential(cred)
+                const renewed = await withMaas(next)
+                if (renewed.model_app_key && renewed.model_app_secret) {
+                  cred = renewed
+                  res = await send(cred)
+                }
+              } catch {
+                // 续期失败：把原响应交回去（magpie 会换号）
+              }
+              if (expired && res.status !== 200) {
+                return new Response(res.body, { status: res.status, headers: { "X-Magpie-Sign-In": "expired" } })
+              }
+            }
+            return res
+          },
+        }
+      },
+
+      async usage(getAuth) {
+        const cred = officeAceCredentialOf(await getAuth())
+        if (!cred) return { error: "未登录", signIn: "expired" }
+        return officeAceUsage(cred)
+      },
+
+      async checkin(getAuth) {
+        const cred = officeAceCredentialOf(await getAuth())
+        if (!cred) return { outcome: "ineligible", message: "未登录" }
+        const r = await officeAceBonusClaim(cred)
+        return r.ok
+          ? { outcome: "claimed", message: "OfficeAce 每日奖励已领取" }
+          : { outcome: "done", message: `今天已领取或暂不可领（${r.code}）` }
+      },
+    },
+
+    provider: {
+      id: OA_PROVIDER,
+      async models(_provider, { auth } = {}) {
+        const cred = officeAceCredentialOf(auth)
+        if (!cred) return oaFallbackModels()
+        try {
+          const full = await withMaas(cred)
+          if (!full.model_app_key) return oaFallbackModels()
+          const live = await maasModels(full)
+          if (!live) return oaFallbackModels()
+          return Object.fromEntries(
+            Object.entries(live).map(([id, m]) => [id, oaModelEntry(m)]),
+          )
+        } catch {
+          return oaFallbackModels()
         }
       },
     },

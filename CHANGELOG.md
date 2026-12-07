@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.2.0 — 2026-12-07
+
+**整合 OfficeAce（华为云 AgentArts / MaaS）为第二个 provider**
+
+- 同一个华为云 OAuth 登录，凭据自动写到 officeace 账号槽；也支持粘贴凭据
+- V11-HMAC-SHA256 签名（订阅/积分/bonus 领取），SDK-HMAC 读 CLAW 权限接口的 MaaS appKey
+- MaaS 模型目录（catalog ∩ rates 白名单，过滤实测 404 的 id）与 Basic 认证聊天转发
+- 积分额度（订阅窗口）+ 每日 bonus 领取（checkin 钩子）
+- 官方 OfficeAce 图标；测试 21 例全绿
+
+
 ## 0.1.3 — 2026-12-07
 
 **每日签到（每日领取）集成**

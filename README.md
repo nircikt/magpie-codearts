@@ -25,6 +25,9 @@ Huawei Cloud **CodeArts**（华为云 CodeArts 智能体模型）的 magpie / Op
 | 每日免费额度 | 聊天时自动 | 免费模型调用带 maas_type: benefit，每天自动 benefit/claim |
 | 活动积分包 | 只读展示 | ops/credit 活动奖励，显示在积分卡片 |
 | 每日登录奖励 | 自动 | 统计接口 usageBasicPackageCredit 自动入账 |
+## OfficeAce（华为云 AgentArts / MaaS）
+
+插件同时提供第二个 provider `officeace`：模型走 MaaS API，积分走订阅接口，每日 bonus 可领。登录时用同一个华为云账号授权即可，MaaS 凭据（`model_app_key` / `model_app_secret`）自动从 CLAW 权限接口读取并写进自己的账号槽。也可以粘贴 `access` / `secret` / `securityToken` / `modelAppKey` 的 JSON。
 ## 安装
 
 ```bash
