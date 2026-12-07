@@ -3,7 +3,7 @@ import test from "node:test"
 
 import { signV11 } from "../src/v11.mjs"
 import { officeAceCredentialOf, OA_FALLBACK_MODELS, OA_UNAVAILABLE_IDS } from "../src/officeace.mjs"
-import { OfficeAcePlugin } from "../index.mjs"
+import { CodeArtsPlugin } from "../index.mjs"
 
 test("V11 签名：Authorization 含派生 scope 与必带头", () => {
   const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
@@ -29,16 +29,15 @@ test("officeAceCredentialOf：新旧字段都认，缺三元组给 null", () => 
   assert.equal(officeAceCredentialOf({ type: "success", access: "{}" }), null)
 })
 
-test("OfficeAce 插件工厂：两个 provider 各自声明且模型表齐全", async () => {
-  const oa = await OfficeAcePlugin({})
-  assert.equal(oa.auth.provider, "officeace")
-  assert.equal(oa.provider.id, "officeace")
+test("单卡片：CodeArts 插件同时暴露 OfficeAce 模型（officeace- 前缀）", async () => {
+  const p = await CodeArtsPlugin({})
+  assert.equal(p.auth.provider, "codearts")
+  assert.equal(p.provider.id, "codearts")
   const config = { provider: {} }
-  oa.config(config)
-  assert.ok(config.provider.officeace)
-  assert.ok(Object.keys(config.provider.officeace.models).length >= 8)
-  assert.equal(oa.auth.methods.length, 2)
-  assert.equal(oa.auth.methods[0].type, "oauth")
+  p.config(config)
+  const ids = Object.keys(config.provider.codearts.models)
+  assert.ok(ids.includes("GLM-5.2"))
+  assert.ok(ids.some((id) => id.startsWith("officeace-")), `应有 officeace- 前缀模型: ${ids.slice(0, 12)}`)
 })
 
 test("目录白名单：404 的 id 永不出现", () => {

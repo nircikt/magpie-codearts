@@ -217,7 +217,11 @@ export async function officeAceBonusClaim(cred) {
 
 export const basicAuth = (cred) => "Basic " + Buffer.from(`${cred.model_app_key}:${cred.model_app_secret}`).toString("base64")
 
-export const maasBase = (cred) => String(cred.maas_base_url || OA_MAAS_MARKET_BASE).replace(/\/+$/, "")
+export const maasBase = (cred) => {
+  const raw = String(cred.maas_base_url || "").trim().replace(/\/+$/, "")
+  if (!raw) return OA_MAAS_MARKET_BASE
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
+}
 
 /** 读 MaaS 模型目录（catalog ∩ token-rates）。 */
 export async function maasModels(cred) {

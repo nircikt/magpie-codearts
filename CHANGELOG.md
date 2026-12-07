@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.2.1 — 2026-12-07
+
+**两个卡片合并成一个**
+
+- 只导出 CodeArtsPlugin 一个插件工厂；OfficeAce 不再单独注册 provider
+- OfficeAce 模型以 `officeace-<id>` 前缀出现在同一张卡片的模型表里，loader 按前缀路由到 MaaS 后端
+- 凭据从 codearts 账号里的 MaaS 字段读，旧账号回退只读本机 officeace 槽
+- 积分窗口与每日 bonus 领取合并进同一张卡片的 usage/checkin
+
+
 ## 0.2.0 — 2026-12-07
 
 **整合 OfficeAce（华为云 AgentArts / MaaS）为第二个 provider**
