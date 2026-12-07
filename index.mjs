@@ -374,18 +374,23 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               free: known?.free,
             })
           }
-          return out
-        } catch {
           // 合并 OfficeAce 的 live 目录（有 MaaS 凭据时）
           const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
           if (oaCred0) {
             try {
               const oa = await maasModels(await withMaas(oaCred0))
-              if (oa) oaModelsInto(base)
+              if (oa) {
+                for (const [id, m] of Object.entries(oa)) {
+                  const key = `officeace-${id}`
+                  out[key] = toModelEntry({ id: key, name: `OfficeAce · ${m.name}`, context: m.context, output: m.output })
+                }
+              }
             } catch {
               // 不影响主目录
             }
           }
+          return out
+        } catch {
           return base
         }
       },
