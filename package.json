@@ -1,6 +1,6 @@
 {
   "name": "magpie-codearts",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "magpie / OpenCode provider plugin for Huawei Cloud CodeArts: OAuth sign-in (PKCE + DPoP + STS), signed chat forwarding, model catalog and credit usage.",
   "type": "module",
   "main": "./index.mjs",

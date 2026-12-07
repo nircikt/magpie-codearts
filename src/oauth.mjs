@@ -2,6 +2,9 @@
 // 关键：回调成功后必须 307 跳回 portal/login?login_succeed=true —— 华为云
 // 靠这个跳转完成 SSO 上下文；直接回 200 会让 magpie 判「sign-in failed」。
 import { createServer } from "node:http"
+import { readFileSync, writeFileSync, unlinkSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { randomHex } from "./util.mjs"
 import { generatePkcePair, generateDpopKeyPair } from "./crypto.mjs"
 import { exchangeAuthorizationCode, CLIENT_ID, REDIRECT_PATH } from "./auth.mjs"
@@ -21,6 +24,38 @@ const LOGIN_PLUGIN_NAME = "snap_AIIDE"
 const LOGIN_PLUGIN_VERSION = "5.2.0"
 const MIN_CALLBACK_PORT = 10000
 const CALLBACK_PORT_TRIES = 20
+const PENDING_FILE = () =>
+  join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), "codearts-oauth-pending.json")
+
+/** 回调拿到的凭据落盘：magpie 登录时插件实例会重建，内存 promise 不可靠。 */
+export function writePendingOAuth(token, keyPair, codeVerifier, port) {
+  try {
+    writeFileSync(PENDING_FILE(), JSON.stringify({
+      token,
+      privateKeyJwk: keyPair.privateKeyJwk,
+      codeVerifier,
+      port,
+      at: Date.now(),
+    }), { mode: 0o600 })
+  } catch {
+    // 写失败不影响正常流程（内存 promise 仍在）
+  }
+}
+
+/** 读最近一次成功的 OAuth 结果（10 分钟内），失败给 null。 */
+export function readPendingOAuth(maxAgeMs = 600_000) {
+  try {
+    const p = JSON.parse(readFileSync(PENDING_FILE(), "utf8"))
+    if (!p?.token?.credentials || Date.now() - p.at > maxAgeMs) return null
+    return p
+  } catch {
+    return null
+  }
+}
+
+export function clearPendingOAuth() {
+  try { unlinkSync(PENDING_FILE()) } catch { /* ignore */ }
+}
 
 /** 授权页 URL（参数与官方 IDE 一致）。 */
 export function buildAuthorizeUrl(port, pkce, ticketId, station = STATIONS.mainland) {
@@ -111,6 +146,8 @@ export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fe
     const port = req.socket.localPort ?? 0
     void exchangeAuthorizationCode(code, pkce.codeVerifier, port, keyPair, fetcher)
       .then((token) => {
+        // 落盘 + settle：magpie 的 callback 可能在插件重建后调用
+        writePendingOAuth(token, keyPair, pkce.codeVerifier, port)
         // 307 跳回 portal 完成 SSO —— 必须等浏览器拿到这个跳转
         res.writeHead(307, { Location: buildPortalResultUrl(true, station) }).end()
         settle.resolve({ token, keyPair, codeVerifier: pkce.codeVerifier })

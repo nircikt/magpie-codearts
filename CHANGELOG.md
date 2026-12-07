@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.2.6 — 2026-12-07
+
+**修复新增账号登录：凭据落盘避免 promise 丢失**
+
+- 浏览器 307 跳回成功但 magpie 报 the sign-in failed —— 根因是 GUI 登录流程中
+  插件实例被重建，内存里的 flow.done promise 丢失
+- 回调拿到 STS token 后写 `codearts-oauth-pending.json`（600），callback 从文件读，
+  内存 promise 仅作后备
+- 同时修掉 git 恢复时带入的重复 import / 文件头（语法错误）
+
+
 ## 0.2.5 — 2026-12-07
 
 **修复新增账号登录失败（the sign-in failed）**
