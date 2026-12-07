@@ -357,13 +357,13 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
     provider: {
       id: PROVIDER,
       async models(_provider, { auth } = {}) {
-        const base = staticModels()
+        const base = oaModelsInto(staticModels())
         const cred = credentialOfAny(auth)
         if (!cred) return base
         try {
           const live = await readBuiltinModels(cred)
           if (!live?.length) return base
-          const out = {}
+          const out = oaModelsInto({})
           for (const m of live) {
             const known = CATALOG.find((c) => c.id === m.id)
             out[m.id] = toModelEntry({
