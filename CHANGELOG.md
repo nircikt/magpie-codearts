@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.2.3 — 2026-12-07
+
+- OfficeAce 卡片名简化为「OfficeAce」（去掉括号说明）
+- 修复 OAuth 登录失败：callback 补 accountId/uid（magpie 用它区分账号，缺了就判 sign-in failed）
+
+
 ## 0.2.2 — 2026-12-07
 
 **一个包两个插件工厂（两个 provider 卡），修正 opencode.mjs 导出名不匹配**
