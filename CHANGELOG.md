@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.2 — 2026-12-07
+
+- 插件图标换成 CodeArts 官方 logo（256px PNG，与其他插件一致的 data URL 形式）
+
 ## 0.1.1 — 2026-12-07
 
 **免费额度整合（参考 magpie-community/plugins 协议）**
