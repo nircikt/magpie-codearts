@@ -309,8 +309,15 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
           if (bf && value && !value.error) {
             value.note = [value.note, `免费额度 ${bf.balance}`].filter(Boolean).join(" · ")
           }
-          // 合并 OfficeAce 积分窗口（同一张卡片）
-          const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
+          // 只有账号 access 里内嵌了 MaaS appKey 的，才合并 OfficeAce 窗口
+          // （新增账号尚未领 MaaS 凭据，不该显示另一份 OfficeAce 额度）
+          let oaCred0 = null
+          try {
+            const raw = typeof auth?.access === "string" ? JSON.parse(auth.access) : auth?.access
+            if (raw?.modelAppKey || raw?.model_app_key) oaCred0 = officeAceCredentialOf(auth)
+          } catch {
+            oaCred0 = null
+          }
           if (oaCred0) {
             try {
               const oa = await officeAceUsage(await withMaas(oaCred0))
