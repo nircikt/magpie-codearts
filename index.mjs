@@ -8,6 +8,7 @@
 
 import { credentialOf, credentialFromTokenResponse, refreshCredential, accountIdentityOf, persistCredential, sessionIdsOf } from "./src/auth.mjs"
 import { readUsage, clearUsageCache } from "./src/usage.mjs"
+import { runDailyCheckin } from "./src/checkin.mjs"
 import { CHAT_API_BASE, claimBenefit, benefitBalance } from "./src/api.mjs"
 import { FREE_MODELS } from "./src/models.mjs"
 import { beijingDay } from "./src/util.mjs"
@@ -252,6 +253,19 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         } catch (e) {
           return { error: `CodeArts 积分读取失败：${e?.message ?? e}`, signIn: e?.signIn === "expired" ? "expired" : "kept" }
         }
+      },
+
+      // ═══ 每日签到（每日领取）═══════════════════════════════════
+      async checkin(getAuth) {
+        let auth
+        try {
+          auth = await getAuth()
+        } catch {
+          return { outcome: "failed", message: "读取登录态失败" }
+        }
+        const cred = credentialOfAny(auth)
+        if (!cred) return { outcome: "ineligible", message: "未登录" }
+        return runDailyCheckin(cred)
       },
     },
 

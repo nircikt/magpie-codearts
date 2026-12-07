@@ -14,6 +14,12 @@ export const creditCampaignUrl = (id) => `${SNAP_HOST}/v1/ops/credit/campaign/${
 export const BENEFIT_CLAIM_URL = `${OPENGW_HOST}/api/v1/benefit/claim`
 export const BENEFIT_BALANCE_URL = `${OPENGW_HOST}/api/v1/user/tokens/balance`
 export const BENEFIT_OK = "0000"
+// 每日签到（「限时福利 → 每日领取」），与 CodeArts IDE 同款流程
+export const OPS_DELIVERY_URL = `${SNAP_HOST}/v1/ops/delivery?channel=IDE`
+export const OPS_CLAIM_URL = `${SNAP_HOST}/v1/ops/claim`
+export const OPS_CONFIRM_URL = `${SNAP_HOST}/v1/ops/confirm`
+export const OPS_CHANNEL = "IDE"
+export const DAILY_CHECKIN_TYPE = "USER_LOGIN"
 
 const TIMEOUT_MS = 20_000
 const SNAP_EXTRA = { lang: "en" }
@@ -155,5 +161,46 @@ export async function benefitBalance(cred) {
     }
   } catch {
     return undefined
+  }
+}
+
+// ═══ 每日签到（每日领取）════════════════════════════════════════
+
+/** 「每日领取」活动列表（USER_LOGIN + 标题含 签到/每日），失败给 { error }。 */
+export async function dailyCampaigns(cred) {
+  try {
+    const r = await signedRequest(cred, "GET", OPS_DELIVERY_URL)
+    if (!r.ok || !r.json) return { error: `活动列表读取失败：HTTP ${r.status}` }
+    const items = Array.isArray(r.json?.items) ? r.json.items : []
+    return {
+      items: items.filter(
+        (it) =>
+          it?.type === DAILY_CHECKIN_TYPE &&
+          /签到|每日/.test(String(it?.title ?? "")),
+      ),
+    }
+  } catch (e) {
+    return { error: `活动列表读取失败：${e?.message ?? e}` }
+  }
+}
+
+/** 领取一个活动项；{campaignId, channel}。失败给 { ok:false, message }。 */
+export async function claimCampaign(cred, campaignId) {
+  try {
+    const r = await signedRequest(cred, "POST", OPS_CLAIM_URL, { campaignId, channel: OPS_CHANNEL })
+    if (!r.ok) return { ok: false, code: String(r.json?.code ?? r.status), message: r.json?.message ?? `HTTP ${r.status}` }
+    return { ok: true, data: r.json }
+  } catch (e) {
+    return { ok: false, network: true, message: e?.message ?? String(e) }
+  }
+}
+
+/** 确认一笔领取（benefit.id 存在才需要）；不确认积分会一直 pending。 */
+export async function confirmCampaign(cred, campaignId) {
+  try {
+    const r = await signedRequest(cred, "POST", OPS_CONFIRM_URL, { campaignId })
+    return r.ok
+  } catch {
+    return false
   }
 }

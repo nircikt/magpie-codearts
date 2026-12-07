@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.3 — 2026-12-07
+
+**每日签到（每日领取）集成**
+
+- `auth.checkin` 钩子：GET /v1/ops/delivery?channel=IDE 列活动 → POST /v1/ops/claim → 带 benefit.id 时 POST /v1/ops/confirm
+- 幂等：CLAIMED 状态判「今天已领取」；账本 ~/.config/magpie/codearts-checkins.json 记录当天已确认项，未确认项下次补确认
+- 与 0.1.1 的每日免费额度（benefit/claim）合计，CodeArts 两个积分获取渠道都已接入
+- 测试 16 例全绿
+
+
 ## 0.1.2 — 2026-12-07
 
 - 插件图标换成 CodeArts 官方 logo（256px PNG，与其他插件一致的 data URL 形式）

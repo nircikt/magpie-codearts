@@ -17,6 +17,14 @@ Huawei Cloud **CodeArts**（华为云 CodeArts 智能体模型）的 magpie / Op
 
 免费模型（glm-5.3-flash / deepseek-v4-flash-0731 / deepseek-v4-pro-0813 / deepseek-v4.1-flash）调用自动带 maas_type: benefit 头，从**每日免费 token 池**计费（不扣积分）；插件每天自动领取一次免费额度（失败 1 小时重试），积分卡片的 note 里显示免费额度余额。
 
+## 积分获取（全部接入）
+
+| 渠道 | 动作 | 说明 |
+|---|---|---|
+| 每日签到（每日领取） | auth.checkin | /v1/ops/delivery?channel=IDE 列活动 → claim → confirm；按天幂等，未确认项下次补确认 |
+| 每日免费额度 | 聊天时自动 | 免费模型调用带 maas_type: benefit，每天自动 benefit/claim |
+| 活动积分包 | 只读展示 | ops/credit 活动奖励，显示在积分卡片 |
+| 每日登录奖励 | 自动 | 统计接口 usageBasicPackageCredit 自动入账 |
 ## 安装
 
 ```bash
