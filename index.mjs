@@ -317,7 +317,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               if (oa && !oa.error && Array.isArray(oa.windows)) {
                 value.windows = [
                   ...(Array.isArray(value.windows) ? value.windows : []),
-                  ...oa.windows.map((w) => ({ ...w, name: `OfficeAce · ${w.name}` })),
+                  ...oa.windows.map((w) => ({ ...w, name: `OA · ${w.name}` })),
                 ]
                 value.note = [value.note, oa.balance].filter(Boolean).join(" · ")
               }

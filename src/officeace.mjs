@@ -205,7 +205,8 @@ export async function officeAceUsage(cred) {
     if (!Number.isFinite(limit)) continue
     const date = String(q?.expired_time ?? "").slice(0, 10)
     const key = String(q?.sku_attr_code ?? "quota")
-    push(`${q.skuName ? q.skuName + " · " : ""}${key}${date ? `（${date} 到期）` : ""}`,
+    // 名称尽量短：magpie 卡片宽度有限，名字太长会把右侧数字挤掉
+    push(`${key}${date ? ` · ${date.slice(5)}` : ""}`,
       limit > 0 ? (used / limit) * 100 : 0, Math.max(0, limit - used), limit, "次")
   }
   for (const b of Array.isArray(sub?.bonus_skus) ? sub.bonus_skus : []) {
