@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.2.2 — 2026-12-07
+
+**一个包两个插件工厂（两个 provider 卡），修正 opencode.mjs 导出名不匹配**
+
+- index.mjs 导出 CodeArtsPlugin + OfficeAcePlugin（各管各的 provider）
+- opencode.mjs 按插件宿主期望的名字重导出：CodeArtsAuthPlugin / OfficeAceAuthPlugin
+- 之前的「合并成一张卡」是错误理解：用户的意思是一个安装包/仓库里有两个 provider 功能
+
+
 ## 0.2.1 — 2026-12-07
 
 **两个卡片合并成一个**
