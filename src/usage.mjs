@@ -54,7 +54,7 @@ export async function readUsage(cred, { fetcher = fetch, now = Date.now() } = {}
     }
   }
 
-  const balance = totalLeft !== undefined ? `${totalLeft} 积分` : ""
+  const balance = totalLeft !== undefined ? `CodeArts 积分余额 ${totalLeft}` : ""
   const value = {
     plan: "CodeArts",
     ...(balance ? { balance } : {}),

@@ -317,9 +317,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               if (oa && !oa.error && Array.isArray(oa.windows)) {
                 value.windows = [
                   ...(Array.isArray(value.windows) ? value.windows : []),
-                  ...oa.windows.map((w) => ({ ...w, name: `OA · ${w.name}` })),
+                  ...oa.windows.map((w) => ({ ...w, name: `OfficeAce 积分余额 · ${w.name.replace("online_search_count", "联网搜索").replace("officeace_picture_count", "生图").replace("officeace_ppt_template_count", "PPT模板").replace("officeace_file_count", "文件")}` })),
                 ]
-                value.note = [value.note, oa.balance].filter(Boolean).join(" · ")
+                // OfficeAce 的余额单独用窗口显示，note 里只留 CodeArts 的信息，避免混淆
               }
             } catch {
               // OfficeAce 读数失败不影响 CodeArts 主卡
