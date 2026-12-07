@@ -519,7 +519,9 @@ export const OfficeAcePlugin = async ({ client } = {}) => {
             try {
               const p = JSON.parse(bodyText)
               if (p.model) p.model = String(p.model).replace(/^officeace\//, "")
-              if (p.thinking === undefined) p.thinking = { type: "disabled" }
+              // glm-5.3 系强制思考，关不掉；用 low 档最省 token（网关不接受 disabled）
+              if (p.thinking === undefined) p.thinking = { type: "enabled" }
+              if (p.reasoning_effort === undefined) p.reasoning_effort = "low"
               bodyText = JSON.stringify(p)
             } catch {
               // 非 JSON 原样发
