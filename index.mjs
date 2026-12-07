@@ -8,7 +8,9 @@
 
 import { credentialOf, credentialFromTokenResponse, refreshCredential, accountIdentityOf, persistCredential, sessionIdsOf } from "./src/auth.mjs"
 import { readUsage, clearUsageCache } from "./src/usage.mjs"
-import { CHAT_API_BASE } from "./src/api.mjs"
+import { CHAT_API_BASE, claimBenefit, benefitBalance } from "./src/api.mjs"
+import { FREE_MODELS } from "./src/models.mjs"
+import { beijingDay } from "./src/util.mjs"
 import { readBuiltinModels } from "./src/api.mjs"
 import { reshapeChatBody, sendChat } from "./src/chat.mjs"
 import { staticModels, toModelEntry, CATALOG } from "./src/models.mjs"
@@ -62,6 +64,19 @@ function recordOf(cred) {
 
 export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
   const log = makeLogger(client, PROVIDER)
+  // 免费额度：每天领取一次（失败 1 小时后重试）；领取状态按业务日
+  const benefitState = { day: "", claimedAt: 0 }
+  const ensureBenefit = async (cred) => {
+    const day = beijingDay()
+    if (benefitState.day === day && Date.now() - benefitState.claimedAt < 3600_000) return benefitState
+    const result = await claimBenefit(cred)
+    benefitState.day = day
+    benefitState.claimedAt = Date.now()
+    benefitState.ok = result.ok
+    if (!result.ok) log("info", `CodeArts benefit 领取未成功：${result.code} ${result.message}`)
+    return benefitState
+  }
+  const isBenefitModel = (model) => FREE_MODELS.has(String(model ?? "").replace(/^codearts\//, ""))
   const option = (key) => {
     try {
       return magpie?.option?.(PROVIDER, key)
@@ -158,6 +173,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               // 会话头：同一账号跨进程/刷新稳定（厂商有 3 会话上限）
               const ids = await sessionIdsOf(useCred)
               const target = (req?.url ?? (typeof input === "string" ? input : String(input ?? ""))) || `${CHAT_API_BASE}/chat/completions`
+              // 免费模型走免费额度池（每日领取后带 maas_type: benefit 头）
+              const benefit = isBenefitModel(parsed?.model)
+              if (benefit) await ensureBenefit(useCred)
               return sendChat({
                 cred: useCred,
                 body,
@@ -166,6 +184,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
                 url: target,
                 chatId: ids.chatId,
                 sessionId: ids.sessionId,
+                benefit,
               })
             }
 
@@ -212,7 +231,12 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         const cred = credentialOfAny(auth)
         if (!cred) return { error: "未登录", signIn: "expired" }
         try {
-          return await readUsage(cred)
+          const value = await readUsage(cred)
+          const bf = await benefitBalance(cred).catch(() => undefined)
+          if (bf && value && !value.error) {
+            value.note = [value.note, `免费额度 ${bf.balance}`].filter(Boolean).join(" · ")
+          }
+          return value
         } catch (e) {
           return { error: `CodeArts 积分读取失败：${e?.message ?? e}`, signIn: e?.signIn === "expired" ? "expired" : "kept" }
         }

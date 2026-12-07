@@ -123,10 +123,14 @@ const ERROR_HINTS = {
  * 发一次聊天：签名 → 带会话头上游 → 返回流（或折算后的 JSON）。
  * `callerStream` 由调用方是否要流式决定。
  */
-export async function sendChat({ cred, body, callerStream, model, chatId = "", sessionId = "", url = `${CHAT_API_BASE}/chat/completions`, fetcher = fetch, retryBaseMs = 2_000 }) {
+export async function sendChat({ cred, body, callerStream, model, chatId = "", sessionId = "", benefit = false, url = `${CHAT_API_BASE}/chat/completions`, fetcher = fetch, retryBaseMs = 2_000 }) {
   // 只序列化一次：签名与发送必须是同一串字节，否则 x-sdk-content-sha256 对不上
   const payload = utf8(JSON.stringify(body))
-  const signed = await signRequestHuawei(cred.access_key_id, cred.secret_access_key, cred.security_token, "POST", url, payload)
+  const signed = await signRequestHuawei(
+    cred.access_key_id, cred.secret_access_key, cred.security_token,
+    "POST", url, payload,
+    benefit ? { maas_type: "benefit" } : undefined,
+  )
   const headers = new Headers()
   signed.forEach((v, k) => {
     if (k !== "host") headers.set(k, v)

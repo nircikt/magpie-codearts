@@ -13,6 +13,10 @@ Huawei Cloud **CodeArts**（华为云 CodeArts 智能体模型）的 magpie / Op
 | **积分用量** | 统计接口读数（可用积分、各积分池）+ `usage()` 卡片窗口 |
 | **自动续期** | STS `refresh_token` 换新凭据，401 时自动刷新并重试一次 |
 
+## 免费额度（0.1.1 起）
+
+免费模型（glm-5.3-flash / deepseek-v4-flash-0731 / deepseek-v4-pro-0813 / deepseek-v4.1-flash）调用自动带 maas_type: benefit 头，从**每日免费 token 池**计费（不扣积分）；插件每天自动领取一次免费额度（失败 1 小时重试），积分卡片的 note 里显示免费额度余额。
+
 ## 安装
 
 ```bash

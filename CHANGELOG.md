@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.1 — 2026-12-07
+
+**免费额度整合（参考 magpie-community/plugins 协议）**
+
+- 免费模型（glm-5.3-flash / deepseek 系）调用带签名头 maas_type: benefit，走每日免费 token 池、不扣积分
+- 每日自动领取免费额度（POST /api/v1/benefit/claim，失败 1 小时重试）
+- 积分卡片 note 显示免费额度余额（GET /api/v1/user/tokens/balance）
+- STS 临时凭据过期（400 APIG.0602）触发自动续期（此前只认 401）
+- 测试 15 例全绿
+
 ## 0.1.0 — 2026-12-07
 
 **自研独立实现，首个可用版本**

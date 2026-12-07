@@ -3,12 +3,17 @@ import { utf8 } from "./util.mjs"
 import { signRequestHuawei } from "./sign.mjs"
 
 export const SNAP_HOST = "https://snap-access.cn-north-4.myhuaweicloud.com"
+export const OPENGW_HOST = "https://opengw.developer.huaweicloud.com"
 export const CHAT_API_BASE = `${SNAP_HOST}/api/v2`
 export const STATS_URL = `${SNAP_HOST}/snap-manager/v1/statistics/plugin`
 export const MODEL_BUILTIN_URL = `${SNAP_HOST}/v1/model/builtin`
 export const CREDIT_PAGE_URL = `${SNAP_HOST}/snap-manager/v1/package/credit/page`
 export const CREDIT_OVERVIEW_URL = `${SNAP_HOST}/v1/ops/credit/overview`
 export const creditCampaignUrl = (id) => `${SNAP_HOST}/v1/ops/credit/campaign/${encodeURIComponent(id)}?pageNum=1&pageSize=100`
+// 免费额度：每日领取 + 余额，免费模型调用带签名头 maas_type: benefit
+export const BENEFIT_CLAIM_URL = `${OPENGW_HOST}/api/v1/benefit/claim`
+export const BENEFIT_BALANCE_URL = `${OPENGW_HOST}/api/v1/user/tokens/balance`
+export const BENEFIT_OK = "0000"
 
 const TIMEOUT_MS = 20_000
 const SNAP_EXTRA = { lang: "en" }
@@ -123,5 +128,32 @@ export async function readBuiltinModels(cred) {
       .filter((m) => m.id)
   } catch {
     return null
+  }
+}
+
+// ═══ 免费额度（benefit）══════════════════════════════════════════
+
+/** 领取今日免费额度（POST /api/v1/benefit/claim，空 body），幂等。 */
+export async function claimBenefit(cred) {
+  try {
+    const r = await signedRequest(cred, "POST", BENEFIT_CLAIM_URL, "{}")
+    const code = String(r.json?.error_code ?? `HTTP ${r.status}`)
+    return { ok: code === BENEFIT_OK, code, message: r.json?.error_msg ?? "" }
+  } catch (e) {
+    return { ok: false, network: true, code: "", message: e?.message ?? String(e) }
+  }
+}
+
+/** 免费 token 池余额（GET /api/v1/user/tokens/balance）；读不到给 undefined。 */
+export async function benefitBalance(cred) {
+  try {
+    const r = await signedRequest(cred, "GET", BENEFIT_BALANCE_URL)
+    if (!r.ok || !r.json) return undefined
+    return {
+      balance: Number(r.json.balance) || 0,
+      token: String(r.json.token ?? r.json.benefit_token ?? "").slice(0, 40),
+    }
+  } catch {
+    return undefined
   }
 }

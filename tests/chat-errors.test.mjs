@@ -54,3 +54,16 @@ test("401 标记 signIn expired", async () => {
     (e) => e.status === 401 && e.signIn === "expired",
   )
 })
+
+test("benefit 免费模型：maas_type 参与签名并随请求发送", async () => {
+  let captured = null
+  const fetcher = async (_url, init) => {
+    captured = init.headers
+    return okStream()
+  }
+  const { body } = reshapeChatBody({ model: "codearts/glm-5.3-flash", messages: [{ role: "user", content: "hi" }] })
+  const res = await sendChat({ cred, body, callerStream: false, benefit: true, fetcher, retryBaseMs: 5 })
+  assert.equal(res.status, 200)
+  assert.equal(captured.get("maas_type"), "benefit", "benefit 头必须发出")
+  assert.match(captured.get("Authorization"), /SignedHeaders=.*maas_type.*,Signature=/, "maas_type 参与签名")
+})
