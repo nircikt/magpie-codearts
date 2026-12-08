@@ -1,9 +1,22 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { sendChat, reshapeChatBody } from "../src/chat.mjs"
+import { sendChat, reshapeChatBody, vendorErrorOf, guardUpstreamStream } from "../src/chat.mjs"
 
 const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
+
+function sseResponse(frames) {
+  return new Response(frames.join("\n\n") + "\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+}
+
+/** 厂商错误帧（真实形状，2026-12-08 实测）。 */
+function permissionErrorStream() {
+  return sseResponse(['data:{"text":"[DONE]","error_code":"TM.000010051","error_msg":"您当前无权调用该模型，请联系企业管理员开通。"}'])
+}
+
+function notPublishedStream() {
+  return sseResponse(['data:{"text":"[DONE]","error_code":"InferHub.APIG.0101.404","error_msg":"The API does not exist or has not been published in the environment"}'])
+}
 
 function busyResponse() {
   return new Response('{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)"}', { status: 400 })
@@ -66,4 +79,91 @@ test("benefit 免费模型：maas_type 参与签名并随请求发送", async ()
   assert.equal(res.status, 200)
   assert.equal(captured.get("maas_type"), "benefit", "benefit 头必须发出")
   assert.match(captured.get("Authorization"), /SignedHeaders=.*maas_type.*,Signature=/, "maas_type 参与签名")
+})
+
+// ═══ 2026-12-08：厂商错误帧 / 空流（真 bug 回归）═══════════════
+
+test("vendorErrorOf 认得出两种真实错误帧形状", () => {
+  const a = vendorErrorOf({ text: "[DONE]", error_code: "TM.000010051", error_msg: "您当前无权调用该模型" })
+  assert.equal(a.code, "TM.000010051")
+  assert.match(a.message, /无权调用/)
+  const b = vendorErrorOf({ error: { message: "boom", code: "X1" } })
+  assert.equal(b.code, "X1")
+  assert.equal(b.message, "boom")
+  assert.equal(vendorErrorOf({ choices: [{ delta: { content: "hi" } }] }), null, "正常帧不是错误")
+})
+
+test("200 + 权限错误帧 → 403，带 vendorCode 诊断（不再当空回复）", async () => {
+  const fetcher = async () => permissionErrorStream()
+  const { body } = reshapeChatBody({ model: "codearts/GLM-5.1", messages: [{ role: "user", content: "hi" }] })
+  await assert.rejects(
+    () => sendChat({ cred, body, callerStream: true, model: "GLM-5.1", fetcher, retryBaseMs: 5 }),
+    (e) => {
+      assert.equal(e.status, 403)
+      assert.equal(e.diag.vendorCode, "TM.000010051")
+      assert.equal(e.diag.kind, "vendor_error")
+      assert.match(e.message, /TM\.000010051/)
+      return true
+    },
+  )
+})
+
+test("200 + 未发布错误帧 → 502 且透出 APIG.0101", async () => {
+  const fetcher = async () => notPublishedStream()
+  const { body } = reshapeChatBody({ model: "codearts/glm-5.3-flash", messages: [{ role: "user", content: "hi" }] })
+  await assert.rejects(
+    () => sendChat({ cred, body, callerStream: true, model: "glm-5.3-flash", fetcher, retryBaseMs: 5 }),
+    (e) => e.status === 502 && /APIG\.0101/.test(e.message) && e.diag.vendorCode === "InferHub.APIG.0101.404",
+  )
+})
+
+test("200 但只有 [DONE] → 502 empty_stream（看门狗兜底）", async () => {
+  const fetcher = async () => sseResponse(["data: [DONE]"])
+  const { body } = reshapeChatBody({ model: "codearts/GLM-5.2", messages: [{ role: "user", content: "hi" }] })
+  await assert.rejects(
+    () => sendChat({ cred, body, callerStream: false, model: "GLM-5.2", fetcher, retryBaseMs: 5 }),
+    (e) => e.status === 502 && e.diag.kind === "empty_stream",
+  )
+})
+
+test("首帧超时 → 502 并中断上游（不拖到宿主超时）", async () => {
+  const stalled = new ReadableStream({ start() {} })
+  const fetcher = async () => new Response(stalled, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const { body } = reshapeChatBody({ model: "codearts/GLM-5.2", messages: [{ role: "user", content: "hi" }] })
+  const t0 = Date.now()
+  await assert.rejects(
+    () => sendChat({ cred, body, callerStream: false, model: "GLM-5.2", fetcher, retryBaseMs: 5, firstFrameMs: 120 }),
+    (e) => e.status === 502 && e.diag.kind === "empty_stream",
+  )
+  assert.ok(Date.now() - t0 < 2000, "看门狗要远早于默认超时")
+})
+
+test("流式调用方：正常帧原样透传（含 [DONE]）", async () => {
+  const fetcher = async () => okStream()
+  const { body } = reshapeChatBody({ model: "codearts/GLM-5.2", messages: [{ role: "user", content: "hi" }] })
+  const res = await sendChat({ cred, body, callerStream: true, model: "GLM-5.2", fetcher, retryBaseMs: 5 })
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  assert.match(text, /"content":"收"/)
+  assert.match(text, /\[DONE\]/)
+})
+
+test("非流式：只有思考没有正文 → 502 empty_content（不再 200 空回复）", async () => {
+  const reasoningOnly = sseResponse([
+    'data: {"choices":[{"delta":{"reasoning_content":"想一想"}}]}',
+    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+    "data: [DONE]",
+  ])
+  const fetcher = async () => reasoningOnly
+  const { body } = reshapeChatBody({ model: "codearts/GLM-5.2", messages: [{ role: "user", content: "hi" }] })
+  await assert.rejects(
+    () => sendChat({ cred, body, callerStream: false, model: "GLM-5.2", fetcher, retryBaseMs: 5 }),
+    (e) => e.status === 502 && e.diag.kind === "empty_content" && e.diag.reasoningBytes > 0,
+  )
+})
+
+test("guardUpstreamStream 直接可测：正常流返回可读 Response", async () => {
+  const { response } = await guardUpstreamStream(okStream(), { model: "GLM-5.2", firstFrameMs: 1000 })
+  assert.equal(response.status, 200)
+  assert.match(await response.text(), /"content":"收"/)
 })

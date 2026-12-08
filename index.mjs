@@ -14,11 +14,11 @@ import { CHAT_API_BASE, claimBenefit, benefitBalance } from "./src/api.mjs"
 import { FREE_MODELS } from "./src/models.mjs"
 import { beijingDay } from "./src/util.mjs"
 import { readBuiltinModels } from "./src/api.mjs"
-import { reshapeChatBody, sendChat } from "./src/chat.mjs"
+import { reshapeChatBody, sendChat, upstreamModelId } from "./src/chat.mjs"
 import { staticModels, toModelEntry, CATALOG } from "./src/models.mjs"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
 import { startOAuthFlow, STATIONS, readPendingOAuth, clearPendingOAuth } from "./src/oauth.mjs"
 import { makeLogger } from "./src/util.mjs"
 import {
@@ -98,17 +98,80 @@ function recordOf(cred) {
 
 export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
   const log = makeLogger(client, PROVIDER)
-  // 免费额度：每天领取一次（失败 1 小时后重试）；领取状态按业务日
-  const benefitState = { day: "", claimedAt: 0 }
-  const ensureBenefit = async (cred) => {
+  // 免费额度：每天领取一次（失败 1 小时后重试）；状态按账号分别记。
+  // 2026-12-08 实测：账号不在任何 benefit 分组时领取回 `4000 invalid channel, group not found`，
+  // 而带 `maas_type: benefit` 的请求会被上游路由到不存在的免费通道（200 + APIG.0101.404 错误帧，
+  // glm-5.3-flash 45s 空流）。所以「能否走 benefit」必须先验证，不能按模型名盲加头。
+  const benefitStates = new Map() // access_key_id → { day, ok, at }
+  const benefitUsable = async (cred) => {
+    const key = String(cred?.access_key_id ?? "")
     const day = beijingDay()
-    if (benefitState.day === day && Date.now() - benefitState.claimedAt < 3600_000) return benefitState
-    const result = await claimBenefit(cred)
-    benefitState.day = day
-    benefitState.claimedAt = Date.now()
-    benefitState.ok = result.ok
-    if (!result.ok) log("info", `CodeArts benefit 领取未成功：${result.code} ${result.message}`)
-    return benefitState
+    const cur = benefitStates.get(key)
+    if (cur && cur.day === day && Date.now() - cur.at < 3600_000) return cur.ok
+    const state = { day, ok: false, at: Date.now() }
+    try {
+      const result = await claimBenefit(cred)
+      state.ok = result.ok
+      if (!result.ok) {
+        // 领取失败但池子里还有余额（已领过）时照样可用
+        const bf = await benefitBalance(cred).catch(() => undefined)
+        if (bf && bf.balance > 0) state.ok = true
+        else log("info", `CodeArts 免费额度不可用（${result.code} ${result.message}），本次不走 benefit 通道`)
+      }
+    } catch (e) {
+      log("info", `CodeArts benefit 检查失败：${e?.message ?? e}`)
+    }
+    benefitStates.set(key, state)
+    return state.ok
+  }
+  // 账号无权调用的模型（TM.000010051 / APIG.0101）记 6 小时，别让目录继续推销它们。
+  // magpie 每个请求都会冷启动插件宿主，内存 Map 跨实例不共享 —— 必须落盘。
+  const UNAVAILABLE_TTL_MS = 6 * 3600_000
+  const unavailableFile = () =>
+    join(process.env.MAGPIE_CACHE_DIR || join(homedir(), ".cache", "magpie"), "codearts-unavailable.json")
+  const loadUnavailable = () => {
+    try {
+      const j = JSON.parse(readFileSync(unavailableFile(), "utf8"))
+      return j && typeof j === "object" && !Array.isArray(j) ? j : {}
+    } catch {
+      return {}
+    }
+  }
+  const saveUnavailable = (all) => {
+    try {
+      const file = unavailableFile()
+      mkdirSync(dirname(file), { recursive: true })
+      const tmp = `${file}.tmp-${process.pid}`
+      writeFileSync(tmp, JSON.stringify(all))
+      renameSync(tmp, file)
+    } catch {
+      // 缓存写不进去不影响主流程
+    }
+  }
+  const noteUnavailable = (cred, model, diag) => {
+    const code = String(diag?.vendorCode ?? "")
+    const message = String(diag?.vendorMessage ?? "")
+    if (!/TM\.000010051|APIG\.0101|does not exist|无权调用/i.test(`${code} ${message}`)) return
+    const key = String(cred?.access_key_id ?? "")
+    if (!key) return
+    const all = loadUnavailable()
+    const map = all[key] ?? {}
+    map[upstreamModelId(model)] = { code, message, until: Date.now() + UNAVAILABLE_TTL_MS }
+    all[key] = map
+    saveUnavailable(all)
+    log("info", `CodeArts ${model} 不可用（${code || "?"} ${message.slice(0, 60)}），6 小时内不再列出`)
+  }
+  const filterUnavailable = (cred, catalog) => {
+    const map = loadUnavailable()[String(cred?.access_key_id ?? "")]
+    if (!map || typeof map !== "object") return catalog
+    const now = Date.now()
+    const out = {}
+    for (const [id, entry] of Object.entries(catalog)) {
+      const hit = map[upstreamModelId(id)]
+      if (hit && Number(hit.until) > now) continue
+      out[id] = entry
+    }
+    return out
   }
   const isBenefitModel = (model) => FREE_MODELS.has(String(model ?? "").replace(/^codearts\//, ""))
   const option = (key) => {
@@ -246,9 +309,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               // 会话头：同一账号跨进程/刷新稳定（厂商有 3 会话上限）
               const ids = await sessionIdsOf(useCred)
               const target = (req?.url ?? (typeof input === "string" ? input : String(input ?? ""))) || `${CHAT_API_BASE}/chat/completions`
-              // 免费模型走免费额度池（每日领取后带 maas_type: benefit 头）
-              const benefit = isBenefitModel(parsed?.model)
-              if (benefit) await ensureBenefit(useCred)
+              // 免费模型先确认账号真有 benefit 分组再带头：没有分组的账号带 maas_type
+              // 会被路由到未发布的免费通道（200 + APIG.0101.404 错误帧，表现为空回复）
+              const benefit = isBenefitModel(parsed?.model) && (await benefitUsable(useCred))
               return sendChat({
                 cred: useCred,
                 body,
@@ -258,6 +321,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
                 chatId: ids.chatId,
                 sessionId: ids.sessionId,
                 benefit,
+                log,
               })
             }
 
@@ -283,9 +347,20 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
                   )
                 }
               } else {
+                // 上游错误帧（无权调用/模型未发布）与空流都带 diag：原样给宿主，
+                // 别再让它显示「an empty reply」这种无信息量的 502
+                const diag = e?.diag
+                if (diag) noteUnavailable(cred, parsed?.model, diag)
                 return Response.json(
-                  { error: { message: `CodeArts 请求失败：${e?.message ?? e}` } },
-                  { status: e?.status === 429 ? 429 : 502, headers: { "X-Magpie-Sign-In": "kept" } },
+                  {
+                    error: {
+                      // 宿主会自己加「CodeArts: 」前缀，这里不要再带
+                      message: String(e?.message ?? e),
+                      type: diag?.vendorCode ? "provider_error" : (diag?.kind ?? "api_error"),
+                      ...(diag ? { diagnostics: diag } : {}),
+                    },
+                  },
+                  { status: e?.status === 429 ? 429 : (e?.status ?? 502), headers: { "X-Magpie-Sign-In": "kept" } },
                 )
               }
             }
@@ -366,7 +441,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         if (!cred) return base
         try {
           const live = await readBuiltinModels(cred)
-          if (!live?.length) return base
+          // builtin 目录为空 = 账号一个模型都没开通，静态表里的只是厂商可能提供的，
+          // 不代表本账号能调；仍然列出（用户可能刚开通），但把已知无权的剔掉
+          if (!live?.length) return filterUnavailable(cred, base)
           const out = oaModelsInto({})
           for (const m of live) {
             const known = CATALOG.find((c) => c.id === m.id)
@@ -393,9 +470,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               // 不影响主目录
             }
           }
-          return out
+          return filterUnavailable(cred, out)
         } catch {
-          return base
+          return filterUnavailable(cred, base)
         }
       },
     },
