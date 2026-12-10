@@ -6,7 +6,7 @@
 // 协议事实（端点 / 签名算法 / 凭据字段）来自厂商协议本身；代码为本仓库
 // 自研实现，不依赖上游插件。
 
-import { credentialOf, credentialFromTokenResponse, refreshCredential, accountIdentityOf, persistCredential, sessionIdsOf } from "./src/auth.mjs"
+import { credentialOf, credentialFromTokenResponse, refreshOnce, accountIdentityOf, persistCredential, sessionIdsOf } from "./src/auth.mjs"
 import { keyPairFromStoredJwk } from "./src/crypto.mjs"
 import { readUsage, clearUsageCache } from "./src/usage.mjs"
 import { runDailyCheckin } from "./src/checkin.mjs"
@@ -96,8 +96,10 @@ function recordOf(cred) {
   }
 }
 
-export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
+export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
   const log = makeLogger(client, PROVIDER)
+  // 契约铁律：用宿主注入的 fetch（经网关/代理/自定义传输），没有才退全局。
+  const hostFetch = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   // 免费额度：每天领取一次（失败 1 小时后重试）；状态按账号分别记。
   // 2026-12-08 实测：账号不在任何 benefit 分组时领取回 `4000 invalid channel, group not found`，
   // 而带 `maas_type: benefit` 的请求会被上游路由到不存在的免费通道（200 + APIG.0101.404 错误帧，
@@ -110,11 +112,11 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
     if (cur && cur.day === day && Date.now() - cur.at < 3600_000) return cur.ok
     const state = { day, ok: false, at: Date.now() }
     try {
-      const result = await claimBenefit(cred)
+const result = await claimBenefit(cred, hostFetch)
       state.ok = result.ok
       if (!result.ok) {
         // 领取失败但池子里还有余额（已领过）时照样可用
-        const bf = await benefitBalance(cred).catch(() => undefined)
+const bf = await benefitBalance(cred, hostFetch).catch(() => undefined)
         if (bf && bf.balance > 0) state.ok = true
         else log("info", `CodeArts 免费额度不可用（${result.code} ${result.message}），本次不走 benefit 通道`)
       }
@@ -186,7 +188,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
     // ═══ ① provider 表 ═══════════════════════════════════════
     config(config) {
       config.provider ??= {}
-      config.provider[PROVIDER] = {
+      // `??=` 只补缺：用户改过的模型开关/选项不能被插件重新覆盖
+      config.provider[PROVIDER] ??= {
         name: PROVIDER_NAME,
         icon: ICON,
         npm: NPM,
@@ -208,6 +211,25 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         },
       ],
       refreshLead: REFRESH_LEAD_MS,
+
+      /**
+       * 宿主在 expires 进入 refreshLead 窗口、发请求前调用（宿主保证同一时刻只续一次）。
+       * 返回值按**合并**语义并入账号记录（比 client.auth.set 整体替换安全）。
+       * 没有这个钩子时，凭据只能在请求失败后被被动救回，面板会先显示「已退出登录」。
+       */
+      async refresh(auth) {
+        const cred = credentialOfAny(auth)
+        if (!cred) throw Object.assign(new Error("CodeArts 未登录"), { signIn: "expired" })
+        const { cred: next } = await refreshOnce(cred, { fetcher: hostFetch })
+        clearUsageCache()
+        const identity = accountIdentityOf(next)
+        return {
+          access: JSON.stringify(next),
+          refresh: String(next.refresh_token ?? ""),
+          expires: expiresMsOf(next) || Date.now() + 3600_000,
+          ...(identity.id ? { accountId: identity.id, uid: identity.id } : {}),
+        }
+      },
 
       methods: [
         {
@@ -287,13 +309,13 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
               if (parsed.reasoning_effort === undefined) parsed.reasoning_effort = "low"
               if (parsed.thinking === undefined) parsed.thinking = { type: "enabled" }
               const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
-              const oaCred = oaCred0 ? await withMaas(oaCred0) : null
+const oaCred = oaCred0 ? await withMaas(oaCred0, hostFetch) : null
               if (!oaCred?.model_app_key) {
                 return Response.json({ error: { message: "OfficeAce 未登录或未开通 MaaS：请到 CodeArts 卡片重新登录", type: "provider_error" } }, { status: 403 })
               }
               // MaaS 端点是固定上游，不能用 magpie 传进来的虚拟 URL
               const target = `${maasBase(oaCred)}/v2/chat/completions`
-              let oaRes = await maasChat(oaCred, JSON.stringify(parsed), { url: target, signal: init?.signal ?? req?.signal })
+let oaRes = await maasChat(oaCred, JSON.stringify(parsed), { url: target, signal: init?.signal ?? req?.signal, fetcher: hostFetch })
               return oaRes
             }
 
@@ -321,6 +343,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
                 chatId: ids.chatId,
                 sessionId: ids.sessionId,
                 benefit,
+                names: reshaped.names,
+                fetcher: hostFetch,
                 log,
               })
             }
@@ -334,8 +358,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
                 e?.signIn === "expired" || e?.status === 401 || /APIG\.0602|security token has expired/i.test(String(e?.message))
               if (expiredToken) {
                 try {
-                  const next = await refreshCredential(cred)
-                  await persistCredential(client, recordOf(next), PROVIDER)
+                  const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
+                  if (!reused) await persistCredential(client, recordOf(next), PROVIDER)
                   cred = next
                   clearUsageCache()
                   res = await send(cred)
@@ -379,8 +403,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         const cred = credentialOfAny(auth)
         if (!cred) return { error: "未登录", signIn: "expired" }
         try {
-          const value = await readUsage(cred)
-          const bf = await benefitBalance(cred).catch(() => undefined)
+const value = await readUsage(cred, { fetcher: hostFetch })
+const bf = await benefitBalance(cred, hostFetch).catch(() => undefined)
           if (bf && value && !value.error) {
             value.note = [value.note, `免费额度 ${bf.balance}`].filter(Boolean).join(" · ")
           }
@@ -388,7 +412,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
           const oaCred0 = officeAceCredentialOf(auth)
           if (oaCred0) {
             try {
-              const oa = await officeAceUsage(await withMaas(oaCred0))
+const oa = await officeAceUsage(await withMaas(oaCred0, hostFetch), hostFetch)
               if (oa && !oa.error && Array.isArray(oa.windows)) {
                 value.windows = [
                   ...(Array.isArray(value.windows) ? value.windows : []),
@@ -422,7 +446,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
         if (oaCred0) {
           try {
-            const r = await officeAceBonusClaim(await withMaas(oaCred0))
+const r = await officeAceBonusClaim(await withMaas(oaCred0, hostFetch), hostFetch)
             parts.push(r.ok ? "OfficeAce 每日奖励已领取" : "OfficeAce 今日已领")
           } catch {
             parts.push("OfficeAce 领取失败")
@@ -440,7 +464,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
         const cred = credentialOfAny(auth)
         if (!cred) return base
         try {
-          const live = await readBuiltinModels(cred)
+const live = await readBuiltinModels(cred, hostFetch)
           // builtin 目录为空 = 账号一个模型都没开通，静态表里的只是厂商可能提供的，
           // 不代表本账号能调；仍然列出（用户可能刚开通），但把已知无权的剔掉
           if (!live?.length) return filterUnavailable(cred, base)
@@ -459,7 +483,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
           const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
           if (oaCred0) {
             try {
-              const oa = await maasModels(await withMaas(oaCred0))
+const oa = await maasModels(await withMaas(oaCred0, hostFetch), hostFetch)
               if (oa) {
                 for (const [id, m] of Object.entries(oa)) {
                   const key = `officeace-${id}`
@@ -485,6 +509,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}) => {
 
 
 // ═══════════════════════════════════════════════════════════════════
-// OfficeAce（华为云 AgentArts / MaaS）—— 第二个 provider
-// 与 CodeArts 共用一次华为云 OAuth 登录，凭据写到 officeace 自己的账号槽。
+// OfficeAce（华为云 AgentArts / MaaS）—— 同卡内的第二组模型，不是第二个 provider
+// 与 CodeArts 共用一次华为云 OAuth 登录，MaaS 凭据挂在同一份账号记录上
+// （model_app_key / model_app_secret / maas_base_url），所以只有一张卡。
 // ═══════════════════════════════════════════════════════════════════

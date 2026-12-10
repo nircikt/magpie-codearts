@@ -1,5 +1,9 @@
 // src/auth.mjs —— 凭据形状、STS 刷新、账号身份（自研实现）
-import { b64Json, firstOf } from "./util.mjs"
+import { createHash } from "node:crypto"
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+import { b64Json, firstOf, sleep } from "./util.mjs"
 import { generateDpopKeyPair, keyPairFromStoredJwk, signDpopJws, sha256Hex } from "./crypto.mjs"
 import { utf8 } from "./util.mjs"
 
@@ -33,7 +37,7 @@ export function credentialOf(auth) {
 }
 
 /** STS token 响应 → 可持久化的凭据。 */
-export function credentialFromTokenResponse(token, codeVerifier, keyPair) {
+export function credentialFromTokenResponse(token, codeVerifier, keyPair, keepSessionId) {
   const c = token?.credentials ?? {}
   return {
     access_key_id: c.access_key_id ?? "",
@@ -43,7 +47,8 @@ export function credentialFromTokenResponse(token, codeVerifier, keyPair) {
     refresh_token: token?.refresh_token,
     code_verifier: codeVerifier,
     dpop_private_key_jwk: keyPair.privateKeyJwk,
-    session_id: randomSessionSeed(),
+// 续期必须沿用旧 session_id：它决定 x-ot-session-id，换掉就换会话槽，
+    // 一分钟内几次续期就把账号的 3 个槽占满（TM.00001041）。`r`n    session_id: keepSessionId ?? randomSessionSeed(),
   }
 }
 
@@ -94,7 +99,7 @@ export async function refreshCredential(cred, fetcher = fetch) {
     keyPair,
     fetcher,
   )
-  const next = credentialFromTokenResponse(token, cred.code_verifier, keyPair)
+const next = credentialFromTokenResponse(token, cred.code_verifier, keyPair, cred.session_id)
   if (!next.refresh_token) next.refresh_token = refreshToken
   if (cred.session_id) next.session_id = cred.session_id
   return next
@@ -173,5 +178,120 @@ export async function persistCredential(client, body, providerId) {
     return true
   } catch {
     return false
+  }
+}
+
+// ═══ 跨进程单飞刷新 ═══════════════════════════════════════════════
+// CodeArts 的 refresh_token 是**一次性**的：用一次后服务端回
+// `STS5.1806 invalid refresh token: 'the refresh token has been used'`。
+// 并发刷新（多请求同时 401、或宿主与插件各刷一次）会让后到的那次直接判死，
+// 账号随即被标「已退出登录」—— 面板上看到的「用了几天突然退出」基本都是这个。
+// magpie 每个请求都可能重建插件宿主，内存 Map 拦不住并发，所以单飞落在进程外：
+// 文件锁 + 60 秒内同 refresh_token 的结果复用（谁先刷成，谁的结果大家共用）。
+
+const REFRESH_CACHE_MS = 60_000
+const REFRESH_LOCK_STALE_MS = 20_000
+const REFRESH_WAIT_MS = 8_000
+
+function cacheDirOf() {
+  return process.env.MAGPIE_CACHE_DIR || join(homedir(), ".cache", "magpie")
+}
+
+function refreshKeyOf(token) {
+  return createHash("sha256").update(String(token)).digest("hex").slice(0, 24)
+}
+
+function readRefreshCache(path) {
+  try {
+    const j = JSON.parse(readFileSync(path, "utf8"))
+if (!j?.cred?.security_token) return null
+    if (Date.now() - Number(j.at ?? 0) > REFRESH_CACHE_MS) return null
+    return j.cred
+  } catch {
+    return null
+  }
+}
+
+function writeRefreshCache(path, cred) {
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.tmp-${process.pid}`
+    writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch {
+    // 缓存写不进去只是少一次复用，不影响刷新本身
+  }
+}
+
+function acquireLock(path, depth = 0) {
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const fd = openSync(path, "wx")
+    try {
+      writeSync(fd, String(process.pid))
+    } finally {
+      closeSync(fd)
+    }
+    return true
+  } catch (e) {
+    if (e?.code !== "EEXIST" || depth > 0) return false
+    // 上次进程刷到一半崩了：超过 20 秒没动就抢过来
+    try {
+      if (Date.now() - statSync(path).mtimeMs > REFRESH_LOCK_STALE_MS) {
+        unlinkSync(path)
+        return acquireLock(path, depth + 1)
+      }
+    } catch {
+      // 锁刚被释放，下一轮循环自己会抢到
+    }
+    return false
+  }
+}
+
+function releaseLock(path) {
+  try {
+    unlinkSync(path)
+  } catch {
+    // 已经没了就算了
+  }
+}
+
+/**
+ * 刷新一次凭据，并发安全。返回 `{cred, reused}`。
+ * `reused: true` 表示复用了别的实例 60 秒内的刷新结果（没再打上游）。
+ */
+export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT_MS } = {}) {
+  const token = firstOf(cred?.refresh_token)
+  if (!token) {
+    throw Object.assign(new Error("CodeArts 凭据缺 refresh_token，请重新登录"), { signIn: "expired" })
+  }
+  const dir = cacheDirOf()
+  const key = refreshKeyOf(token)
+  const cachePath = join(dir, `codearts-refresh-${key}.json`)
+  const lockPath = join(dir, `codearts-refresh-${key}.lock`)
+
+  const hit = readRefreshCache(cachePath)
+  if (hit) return { cred: hit, reused: true }
+
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    if (acquireLock(lockPath)) break
+    if (Date.now() > deadline) {
+      // 别人正在刷：不抢着再烧一次一次性 token，交给宿主下一轮
+      throw Object.assign(new Error("CodeArts 续期正在其他实例进行，稍后重试"), { signIn: "kept" })
+    }
+    await sleep(200)
+    const shared = readRefreshCache(cachePath)
+    if (shared) return { cred: shared, reused: true }
+  }
+
+  try {
+    const again = readRefreshCache(cachePath)
+    if (again) return { cred: again, reused: true }
+    const next = await refreshCredential(cred, fetcher)
+    writeRefreshCache(cachePath, next)
+    return { cred: next, reused: false }
+  } finally {
+    releaseLock(lockPath)
   }
 }

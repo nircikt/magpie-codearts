@@ -52,11 +52,12 @@ export async function runDailyCheckin(cred) {
   const listed = await dailyCampaigns(cred)
   if (listed.error) return { outcome: "failed", message: listed.error }
   const items = listed.items
-  if (!items.length) return { outcome: "inactive", message: "当前没有每日领取活动" }
+if (!items.length) return { outcome: "inactive", message: "当前没有可领取的活动（签到已领或需要认证）" }
 
   const parts = []
   let granted = 0
-  let outcome = "claimed"
+// 初值 done：全部都是「已领/不可领」时不能报 claimed（那是假的领取成功）
+  let outcome = "done"
 
   for (const item of items) {
     const campaignId = item?.campaignId

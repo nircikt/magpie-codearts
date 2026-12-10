@@ -12,7 +12,15 @@ export const CATALOG = [
 
 export const FREE_MODELS = new Set(CATALOG.filter((m) => m.free).map((m) => m.id))
 
-/** magpie 模型条目（cost 全 0：CodeArts 按积分包计量，模型单价由「消耗系数」决定）。 */
+/**
+ * magpie 模型条目（cost 全 0：CodeArts 按积分包计量，模型单价由「消耗系数」决定）。
+ *
+ * 注意三处契约拼写（写错位置 = 静默为假，不报错）：
+ * - `tool_call`：config() 静态目录（下划线）
+ * - `toolcall`：provider.models() 动态目录（无下划线）
+ *   本函数两者都写，因为它同时服务于静态与动态两处。
+ * - `free`：是否消耗订阅/积分额度（不是 `rate===0`），漏写会让免费模型按付费计权。
+ */
 export function toModelEntry(m) {
   return {
     id: m.id,
@@ -20,7 +28,9 @@ export function toModelEntry(m) {
     api: { id: m.id, url: "", npm: "@ai-sdk/openai-compatible" },
     status: "active",
     limit: { context: m.context ?? 0, output: m.output ?? 0 },
+    free: m.free === true,
     tool_call: true,
+    toolcall: true,
     reasoning: true,
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },

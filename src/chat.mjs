@@ -4,6 +4,9 @@ import { signRequestHuawei } from "./sign.mjs"
 import { CHAT_API_BASE } from "./api.mjs"
 
 export const MAX_OUTPUT_TOKENS = 65_536
+// 签名请求体上限：>12MB 时 APIG 先收完全部数据再回 401 `body too large`（看着像签名错），
+// 实测要等 30 秒。本地先判，直接 413，省掉那 30 秒和一次白跑。
+export const MAX_SIGNED_BODY = 12 * 1024 * 1024
 const TOOL_NAME_LIMIT = 64
 const NO_THINKING = new Set(["none", "off", "disabled"])
 // 网关按 x-ot-session-id 区分会话：不带这个头的请求 = 独立会话（只占约 1 分钟），
@@ -58,24 +61,146 @@ export function reshapeChatBody(parsed, { thinking = true } = {}) {
     if (typeof body[k] === "number" && body[k] > MAX_OUTPUT_TOKENS) body[k] = MAX_OUTPUT_TOKENS
   }
 
+  // 大陆站对任何非空 `stop` 一律 400 InferHub.001001005.400 —— 直接删，
+  // 让「能跑」优先于「能停」（上游同样处理）。
+  if (body.stop !== undefined) {
+    const keep = Array.isArray(body.stop) ? body.stop.filter((s) => typeof s === "string" && s.trim()) : []
+    if (keep.length) delete body.stop
+    else delete body.stop
+  }
+
+  // GLM 系 + 带 tools：上游把工具参数攒到最后一次性发，网关 60s 空闲会断流。
+  // 注入 tool_stream 让它边生成边发；模型不接受时 sendChat 会去掉重发。
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+  if (hasTools && body.tool_stream === undefined && /glm/i.test(body.model)) {
+    body.tool_stream = true
+  }
+
   const names = shortenToolNames(body)
   body.stream = true
   return { body, names }
 }
 
-/** 工具名超过 64 字符即截断并记录映射，回复里再还原。 */
-export function shortenToolNames(body) {
-  if (!Array.isArray(body.tools) || !body.tools.length) return null
-  const map = new Map()
-  for (const tool of body.tools) {
-    const fn = tool?.function
-    if (!fn || typeof fn.name !== "string") continue
-    if (fn.name.length <= TOOL_NAME_LIMIT) continue
-    const short = fn.name.slice(0, TOOL_NAME_LIMIT)
-    map.set(short, fn.name)
-    fn.name = short
+/** 工具名可写位置（网关只认 tools[].function.name，历史里的也要一起改）。 */
+function toolNameSlots(body) {
+  const slots = []
+  for (const tool of Array.isArray(body.tools) ? body.tools : []) {
+    if (typeof tool?.function?.name === "string") slots.push(tool.function)
+    if (typeof tool?.name === "string" && !tool?.function) slots.push(tool)
   }
+  for (const fn of Array.isArray(body.functions) ? body.functions : []) {
+    if (typeof fn?.name === "string") slots.push(fn)
+  }
+  const choice = body.tool_choice?.function ?? body.function_call
+  if (choice && typeof choice.name === "string") slots.push(choice)
+  for (const msg of Array.isArray(body.messages) ? body.messages : []) {
+    for (const tc of Array.isArray(msg?.tool_calls) ? msg.tool_calls : []) {
+      if (typeof tc?.function?.name === "string") slots.push(tc.function)
+    }
+    if ((msg?.role === "tool" || msg?.role === "function") && typeof msg.name === "string") {
+      slots.push(msg)
+    }
+  }
+  return slots
+}
+
+/**
+ * 工具名超过 64 字符会被网关 413（InferHub.001001017.413）。
+ * 截断成 `前55 + "_" + sha-ish8`：既是合法名，也能从短名反推回原名（回填用）。
+ * 返回 Map<短名, 原名>；没截断返回 null。
+ */
+export function shortenToolNames(body) {
+  const slots = toolNameSlots(body)
+  if (!slots.length) return null
+  const taken = new Set(slots.map((s) => s.name))
+  const map = new Map()
+  for (const slot of slots) {
+    const name = slot.name
+    if (name.length <= TOOL_NAME_LIMIT) continue
+    let short = map.get(keyOfShort(name))
+    if (!short) {
+      short = makeShortName(name, taken)
+      map.set(keyOfShort(name), short)
+      map.set(short, name)
+      taken.add(short)
+    }
+    slot.name = short
+  }
+  // 只留 短名→原名 方向
+  for (const [k, v] of [...map]) if (v.length <= TOOL_NAME_LIMIT) map.delete(k)
   return map.size ? map : null
+}
+
+const keyOfShort = (full) => `#full#${full}`
+
+function makeShortName(name, taken) {
+  const digest = Array.from(utf8(name)).reduce((h, b) => (h * 31 + b) >>> 0, 7).toString(16).padStart(8, "0")
+  for (let salt = 0; salt < 8; salt++) {
+    const tail = salt ? `${digest}${salt}`.slice(-8) : digest
+    const candidate = `${name.slice(0, TOOL_NAME_LIMIT - 9)}_${tail}`
+    if (!taken.has(candidate)) return candidate
+  }
+  return `${name.slice(0, TOOL_NAME_LIMIT - 9)}_${digest}`
+}
+
+/** 流式回复里的截断工具名 → 原名（只在真的截断过时才走重打包路径）。 */
+export function restoreToolNamesInStream(response, map) {
+  if (!map?.size || !response.body) return response
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  const acc = new Map() // tool index → 已累积的短名
+  let buf = ""
+  const body = response.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        buf += dec.decode(chunk, { stream: true })
+        const parts = buf.split(/\n\n+/)
+        buf = parts.pop() ?? ""
+        if (!parts.length) return
+        const out = []
+        for (const block of parts) {
+          const lines = block.split("\n").map((line) => {
+            if (!line.startsWith("data:")) return line
+            const data = line.slice(5).trim()
+            if (!data || data === "[DONE]") return line
+            let json
+            try {
+              json = JSON.parse(data)
+            } catch {
+              return line
+            }
+            const calls = json?.choices?.[0]?.delta?.tool_calls
+            if (!Array.isArray(calls) || !calls.length) return line
+            let changed = false
+            for (const tc of calls) {
+              const i = Number.isInteger(tc?.index) ? tc.index : 0
+              const piece = tc?.function?.name
+              if (typeof piece !== "string" || !piece) continue
+              const seen = (acc.get(i) ?? "") + piece
+              acc.set(i, seen)
+              const full = map.get(seen)
+              if (full) {
+                // 整名已到齐：把这一帧的名字换成原名的对应片段
+                const before = seen.length - piece.length
+                tc.function.name = full.slice(before)
+                changed = true
+              }
+            }
+            return changed ? `data:${JSON.stringify(json)}` : line
+          })
+          out.push(lines.join("\n"))
+        }
+        controller.enqueue(enc.encode(`${out.join("\n\n")}\n\n`))
+      },
+      flush(controller) {
+        if (buf) controller.enqueue(enc.encode(buf))
+      },
+    }),
+  )
+  const headers = new Headers(response.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  return new Response(body, { status: response.status, headers })
 }
 
 /** SSE 文本 → 事件数组（data: 行，[DONE] 收尾）。 */
@@ -369,10 +494,61 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
   return { response: new Response(stream, { status: res.status, headers: res.headers }), stats }
 }
 
+/** 400 里点名哪个参数不被接受 → 要删的键（没有就返回 null）。 */
+export function paramToDrop(text, body = {}) {
+  const t = String(text ?? "")
+  if (!/400|InferHub\.001|invalid|not support|unknown/i.test(t)) return null
+  if (/\bthinking\b/i.test(t) && "thinking" in body) return ["thinking"]
+  if (/tool_stream/i.test(t) && "tool_stream" in body) return ["tool_stream"]
+  if (/reasoning_effort/i.test(t) && "reasoning_effort" in body) return ["reasoning_effort"]
+  return null
+}
+
 const ERROR_HINTS = {
   401: "CodeArts 登录已失效",
   403: "CodeArts 网关拒绝了这个请求（网络繁忙或权限不足）",
   429: "CodeArts 会话被限流（同时进行的会话过多），稍后重试",
+}
+
+/** 内容审核拒绝：这是请求内容的问题，换账号/续期都没用。 */
+export function isContentFilter(text) {
+  return /InferHub\.ModelArts\.81011|content[_\s-]?filter|内容审核|违规内容/i.test(String(text ?? ""))
+}
+
+/**
+ * 上游 HTTP 错误 → 带 magpie 语义的错误。
+ *
+ * 三处必须分开（否则好账号会被批量标失效）：
+ * - `403 TM.00000001` 是 WAF「网络繁忙」，不是登录过期 → 503 + kept，让宿主换账号；
+ * - 内容审核拒绝 → 400，先于 401/403 判；
+ * - `APIG.0602` 等临时凭据过期是 **400** 不是 401，也要续期。
+ */
+export function upstreamErrorOf(status, text) {
+  const raw = String(text ?? "")
+  const hint = ERROR_HINTS[status] ?? `CodeArts 上游错误 HTTP ${status}`
+  const detail = raw ? `：${raw.slice(0, 300)}` : ""
+  if (isContentFilter(raw)) {
+    return Object.assign(new Error(`CodeArts 内容审核拒绝${detail}`), {
+      status: 400,
+      signIn: "kept",
+      diag: { kind: "content_filter", vendorCode: "InferHub.ModelArts.81011" },
+    })
+  }
+  if (status === 403 && /TM\.00000001|网络繁忙/i.test(raw)) {
+    return Object.assign(new Error(`CodeArts 网关暂时繁忙（WAF 拒绝，非登录问题）${detail}`), {
+      status: 503,
+      signIn: "kept",
+      diag: { kind: "waf_busy", vendorCode: "TM.00000001" },
+    })
+  }
+  const error = Object.assign(new Error(`${hint}${detail}`), { status })
+  // STS 临时凭据过期是 HTTP 400 APIG.0602（不是 401），也要触发续期
+  if (status === 401 || /APIG\.0602|security token has expired/i.test(raw)) {
+    error.signIn = "expired"
+  } else if (status === 403) {
+    error.signIn = "kept"
+  }
+  return error
 }
 
 /**
@@ -391,57 +567,84 @@ export async function sendChat({
   fetcher = fetch,
   retryBaseMs = 2_000,
   firstFrameMs = FIRST_FRAME_TIMEOUT_MS,
+  names = null,
   log,
 }) {
   // 只序列化一次：签名与发送必须是同一串字节，否则 x-sdk-content-sha256 对不上
-  const payload = utf8(JSON.stringify(body))
-  const signed = await signRequestHuawei(
-    cred.access_key_id, cred.secret_access_key, cred.security_token,
-    "POST", url, payload,
-    benefit ? { maas_type: "benefit" } : undefined,
-  )
-  const headers = new Headers()
-  signed.forEach((v, k) => {
-    if (k !== "host") headers.set(k, v)
-  })
-  headers.set("Content-Type", "application/json")
-  headers.set("lang", "en")
-  headers.set("user-agent", CHAT_UA)
-  headers.set("x-snap-traceid", randomHex(16))
-  headers.set("x-ot-trace-id", randomHex(16))
-  headers.set("x-ot-span-id", randomHex(8))
-  if (chatId) headers.set("Chat-Id", chatId)
-  if (sessionId) headers.set("Session-Id", sessionId)
-  // 决定「占哪个会话槽」的就是这个头
-  if (sessionId) headers.set(SESSION_HEADER, sessionId)
+  const buildPayload = (b) => utf8(JSON.stringify(b))
 
   // 会话占满（TM.00001041）是瞬态：厂商限 3 个并发会话，等它空出来再发。
   const SESSION_BUSY = /TM\.00001041|并发会话数已达上限/
-  let res
-  for (let attempt = 0; ; attempt++) {
-    res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error" })
-    if (res.ok || attempt >= 5) break
-    const text = await res.clone().text().catch(() => "")
-    if (!SESSION_BUSY.test(text)) break
-    await sleep(Math.min(15_000, retryBaseMs * 2 ** attempt))
+
+  /** 签名并发送一次（含会话占用重试）。返回 {res, text?}。 */
+  const dispatch = async (chatBody) => {
+    const payload = buildPayload(chatBody)
+    // >12MB 时 APIG 会等收完全部数据才回 401 `body too large`（伪装成签名错），
+    // 本地先拦成 413，别让调用方白等 30 秒。
+    if (payload.length > MAX_SIGNED_BODY) {
+      throw Object.assign(
+        new Error(`请求体 ${(payload.length / 1048576).toFixed(1)}MB 超过 CodeArts 上限 12MB，请压缩上下文`),
+        { status: 413, signIn: "kept", diag: { kind: "body_too_large" } },
+      )
+    }
+    const signed = await signRequestHuawei(
+      cred.access_key_id, cred.secret_access_key, cred.security_token,
+      "POST", url, payload,
+      benefit ? { maas_type: "benefit" } : undefined,
+    )
+    const headers = new Headers()
+    signed.forEach((v, k) => {
+      if (k !== "host") headers.set(k, v)
+    })
+    headers.set("Content-Type", "application/json")
+    headers.set("lang", "en")
+    headers.set("user-agent", CHAT_UA)
+    headers.set("x-snap-traceid", randomHex(16))
+    headers.set("x-ot-trace-id", randomHex(16))
+    headers.set("x-ot-span-id", randomHex(8))
+    if (chatId) headers.set("Chat-Id", chatId)
+    if (sessionId) headers.set("Session-Id", sessionId)
+    // 决定「占哪个会话槽」的就是这个头
+    if (sessionId) headers.set(SESSION_HEADER, sessionId)
+
+    let res
+    for (let attempt = 0; ; attempt++) {
+      res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error" })
+      if (res.ok || attempt >= 5) break
+      const text = await res.clone().text().catch(() => "")
+      if (!SESSION_BUSY.test(text)) break
+      await sleep(Math.min(15_000, retryBaseMs * 2 ** attempt))
+    }
+    if (res.ok) return { res }
+    return { res, text: await res.text().catch(() => "") }
   }
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "")
-    const hint = ERROR_HINTS[res.status] ?? `CodeArts 上游错误 HTTP ${res.status}`
-    const message = `${hint}${text ? `：${text.slice(0, 200)}` : ""}`
-    const error = Object.assign(new Error(message), { status: res.status })
-    // STS 临时凭据过期是 HTTP 400 APIG.0602（不是 401），也要触发续期
-    if (res.status === 401 || /APIG\.0602|security token has expired/i.test(text)) error.signIn = "expired"
-    throw error
+  // 模型不接受某个参数时（thinking / tool_stream / reasoning_effort）上游回 400，
+  // 去掉那个参数重发一次 —— 总比让整条请求失败好（上游同样兜底）。
+  let chatBody = body
+  let outcome
+  for (let pass = 0; ; pass++) {
+    outcome = await dispatch(chatBody)
+    if (outcome.res.ok || pass >= 2) break
+    const drop = paramToDrop(outcome.text, chatBody)
+    if (!drop) break
+    if (log) log("info", `CodeArts ${model} 上游不接受 ${drop.join("/")}，去掉后重发`)
+    const next = { ...chatBody }
+    for (const k of drop) delete next[k]
+    chatBody = next
   }
+  if (!outcome.res.ok) throw upstreamErrorOf(outcome.res.status, outcome.text)
+  const res = outcome.res
 
   // 200 也可能藏着厂商错误帧或干脆不出帧 —— 先过看门狗再决定
   const { response: guarded, stats } = await guardUpstreamStream(res, { model, firstFrameMs, log })
 
-  if (callerStream) return guarded
+  // 工具名被截断过才重打包（罕见路径）；否则原样直通，零额外开销
+  const streamed = names?.size ? restoreToolNamesInStream(guarded, names) : guarded
 
-  const text = await guarded.text()
+  if (callerStream) return streamed
+
+  const text = await streamed.text()
   const json = foldAnswer(parseSse(text), model)
   const message = json.choices?.[0]?.message
   if (!message?.content && !message?.tool_calls?.length) {

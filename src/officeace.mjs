@@ -106,7 +106,7 @@ export function officeAceRecordOf(cred) {
 const maasCache = new Map() // identity -> { at, info }
 
 /** 读 CLAW 权限校验里的 MaaS Basic 凭据与基址（SDK-HMAC 签名）。 */
-export async function fetchMaasInfo(cred) {
+export async function fetchMaasInfo(cred, fetcher = globalThis.fetch) {
   const url = `${OA_CLAW_BASE}${OA_PERMISSION_PATH}`
   const signed = await signRequestHuawei(
     cred.access_key_id,
@@ -121,7 +121,7 @@ export async function fetchMaasInfo(cred) {
   signed.forEach((v, k) => {
     if (k !== "host") headers.set(k, v)
   })
-  const res = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) })
+const res = await fetcher(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) })
   if (!res.ok) throw new Error(`OfficeAce 权限校验失败：HTTP ${res.status}`)
   const body = await res.json().catch(() => null)
   const info = body?.subscription?.model_info
@@ -134,12 +134,12 @@ export async function fetchMaasInfo(cred) {
 }
 
 /** 给凭据补 MaaS 字段（每账号 6 小时一次，best effort）。 */
-export async function withMaas(cred) {
+export async function withMaas(cred, fetcher = globalThis.fetch) {
   if (cred.model_app_key) return cred
   const identity = cred.session_id || cred.access_key_id
   const hit = maasCache.get(identity)
   if (hit && Date.now() - hit.at < 6 * 3600_000) return { ...cred, ...hit.info }
-  const info = await fetchMaasInfo(cred).catch(() => null)
+const info = await fetchMaasInfo(cred, fetcher).catch(() => null)
   if (!info?.model_app_key) return cred
   maasCache.set(identity, { at: Date.now(), info })
   return { ...cred, ...info }
@@ -148,9 +148,9 @@ export async function withMaas(cred) {
 // ═══ 订阅（V11 签名）：积分与奖励领取 ═════════════════════════════
 
 /** 一次 V11 签名请求。 */
-async function v11Request(cred, url, method = "GET", body) {
+async function v11Request(cred, url, method = "GET", body, fetcher = globalThis.fetch) {
   const headers = signV11(url, cred, method, body)
-  const res = await fetch(url, {
+const res = await fetcher(url, {
     method,
     headers,
     ...(body === undefined ? {} : { body }),
@@ -168,8 +168,8 @@ async function v11Request(cred, url, method = "GET", body) {
 }
 
 /** 订阅读数（积分窗口）→ magpie usage 形状。 */
-export async function officeAceUsage(cred) {
-  const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_SUBSCRIPTION_PATH}`)
+export async function officeAceUsage(cred, fetcher = globalThis.fetch) {
+const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_SUBSCRIPTION_PATH}`, "GET", undefined, fetcher)
   if (!r.ok || !r.json) {
     return { error: `OfficeAce 订阅读取失败：HTTP ${r.status}`, windows: [], signIn: r.status === 401 || r.status === 403 ? "expired" : "kept" }
   }
@@ -179,7 +179,7 @@ export async function officeAceUsage(cred) {
     if (!Number.isFinite(amount)) return
     windows.push({
       name,
-      used: Number.isFinite(used) ? Math.max(0, Math.min(100, used)) : 0,
+...(Number.isFinite(used) ? { used: Math.max(0, Math.min(100, used)) } : {}),
       amount,
       ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
       unit,
@@ -201,13 +201,13 @@ export async function officeAceUsage(cred) {
   )
   for (const q of quotas) {
     const limit = Number(q?.sku_value ?? q?.total)
-    const used = Number(q?.current_value ?? 0)
+const used = Number(q?.current_value)
     if (!Number.isFinite(limit)) continue
     const date = String(q?.expired_time ?? "").slice(0, 10)
     const key = String(q?.sku_attr_code ?? "quota")
     // 名称尽量短：magpie 卡片宽度有限，名字太长会把右侧数字挤掉
     push(`${key}${date ? ` · ${date.slice(5)}` : ""}`,
-      limit > 0 ? (used / limit) * 100 : 0, Math.max(0, limit - used), limit, "次")
+limit > 0 && Number.isFinite(used) ? (used / limit) * 100 : undefined, Math.max(0, limit - (Number.isFinite(used) ? used : 0)), limit, "次")
   }
   for (const b of Array.isArray(sub?.bonus_skus) ? sub.bonus_skus : []) {
     const points = Number(b?.points)
@@ -235,8 +235,8 @@ export async function officeAceUsage(cred) {
 }
 
 /** 每日奖励领取（bonus/claim）。 */
-export async function officeAceBonusClaim(cred) {
-  const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_BONUS_CLAIM_PATH}`, "POST", "{}")
+export async function officeAceBonusClaim(cred, fetcher = globalThis.fetch) {
+const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_BONUS_CLAIM_PATH}`, "POST", "{}", fetcher)
   if (!r.ok) {
     const code = String(r.json?.code ?? r.json?.error_code ?? r.status)
     return { ok: false, code, message: r.json?.message ?? r.json?.error_msg ?? `HTTP ${r.status}` }
@@ -255,10 +255,10 @@ export const maasBase = (cred) => {
 }
 
 /** 读 MaaS 模型目录（catalog ∩ token-rates）。 */
-export async function maasModels(cred) {
+export async function maasModels(cred, fetcher = globalThis.fetch) {
   const base = maasBase(cred)
   try {
-    const res = await fetch(`${base}${OA_MODELS_PATH}`, {
+const res = await fetcher(`${base}${OA_MODELS_PATH}`, {
       headers: { accept: "application/json", authorization: basicAuth(cred) },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
@@ -285,7 +285,7 @@ export async function maasModels(cred) {
 }
 
 /** 一次 MaaS 聊天：Bearer → Basic，去 provider 前缀。 */
-export async function maasChat(cred, bodyText, { url, signal } = {}) {
+export async function maasChat(cred, bodyText, { url, signal, fetcher = globalThis.fetch } = {}) {
   const parsed = (() => {
     try {
       return JSON.parse(bodyText)
@@ -298,7 +298,7 @@ export async function maasChat(cred, bodyText, { url, signal } = {}) {
     bodyText = JSON.stringify(parsed)
   }
   const target = url || `${maasBase(cred)}${OA_CHAT_PATH}`
-  return fetch(target, {
+return fetcher(target, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: basicAuth(cred) },
     body: bodyText,

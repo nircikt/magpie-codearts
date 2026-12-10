@@ -25,7 +25,7 @@ const TIMEOUT_MS = 20_000
 const SNAP_EXTRA = { "Agent-Type": "PromptCenter", "X-Language": "zh-cn", lang: "en" }
 
 /** 签名并发送一个请求；返回 {status, ok, text, json}。 */
-export async function signedRequest(cred, method, url, body, { extraHeaders, timeoutMs = TIMEOUT_MS } = {}) {
+export async function signedRequest(cred, method, url, body, { extraHeaders, timeoutMs = TIMEOUT_MS, fetcher = globalThis.fetch } = {}) {
   const payload = body === undefined ? new Uint8Array() : utf8(typeof body === "string" ? body : JSON.stringify(body))
   const headers = await signRequestHuawei(
     cred.access_key_id,
@@ -40,7 +40,7 @@ export async function signedRequest(cred, method, url, body, { extraHeaders, tim
   headers.forEach((v, k) => {
     if (k !== "host") out.set(k, v)
   })
-  const res = await fetch(url, {
+  const res = await (typeof fetcher === "function" ? fetcher : globalThis.fetch)(url, {
     method,
     headers: out,
     ...(payload.length ? { body: payload } : {}),
@@ -58,15 +58,17 @@ export async function signedRequest(cred, method, url, body, { extraHeaders, tim
 }
 
 /** 读用量统计（metrics 数组），失败给 null。 */
-export async function readStats(cred) {
+export async function readStats(cred, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "GET", STATS_URL)
+const r = await signedRequest(cred, "GET", STATS_URL, undefined, { fetcher })
     if (!r.ok || !r.json) return null
     const list = Array.isArray(r.json.metrics) ? r.json.metrics : []
     const map = new Map()
     for (const m of list) {
       if (m && typeof m.name === "string") {
-        map.set(m.name, { value: Number(m.value), tokens: Number(m.usage_token_num) || 0 })
+        // 保留厂商原始字段：出窗口要用 package_credit_amount / _remain / _expiring_amount，
+        // 只留 value 的话批次接口一挂就完全没有余额可显示。
+        map.set(m.name, { ...m, value: Number(m.value), tokens: Number(m.usage_token_num) || 0 })
       }
     }
     return map
@@ -81,25 +83,45 @@ const PACKAGE_METRICS = {
   bonus: "usageBonusPackageCredit",
 }
 
-/** 读积分批次（包 + 活动），失败给 undefined。 */
-export async function readCreditBatches(cred) {
+// `package/credit/page` 在部分环境根本没发布（回 `APIG.0101 404 API does not exist`）。
+// 不记下来的话每次读额度都要白跑两三个请求；挂掉后一小时内不再试。
+let creditPageDeadUntil = 0
+export function resetCreditPageBreaker() {
+  creditPageDeadUntil = 0
+}
+
+/** 读积分批次（包 + 活动），失败给 undefined。批次只用来补「到期/即将过期」，缺了不影响出窗口。 */
+export async function readCreditBatches(cred, fetcher = globalThis.fetch) {
+  if (Date.now() < creditPageDeadUntil) return undefined
   const batches = []
   let reached = false
-  for (const query of [{ packageType: "basic" }, { packageType: "ondemand" }, { packageType: "bonus" }]) {
+  // 上游形状：一次查 basic+ondemand，另一次查 bonus；多带排序字段
+  for (const packageTypes of [["basic", "ondemand"], ["bonus"]]) {
     try {
-      const r = await signedRequest(cred, "POST", CREDIT_PAGE_URL, query)
+      const r = await signedRequest(cred, "POST", CREDIT_PAGE_URL, {
+        pageNum: 1,
+        pageSize: 100,
+        sortField: "created_time",
+        sortOrder: "desc",
+        packageTypes,
+      }, { fetcher })
+      if (r.status === 404 || /APIG\.0101/.test(r.text ?? "")) {
+        creditPageDeadUntil = Date.now() + 3600_000
+        return undefined
+      }
       const list = Array.isArray(r.json?.data?.list) ? r.json.data.list : Array.isArray(r.json?.list) ? r.json.list : []
       if (!r.ok || !list.length) continue
       reached = true
       for (const p of list) {
         const metric = PACKAGE_METRICS[p?.packageType]
         if (!metric) continue
-        const amount = Number(p?.creditAmount) || 0
+        const amount = Number(p?.creditAmount ?? p?.credit_amount) || 0
+        const used = Number(p?.creditUsed ?? p?.credit_used) || 0
         batches.push({
           metric,
           amount,
-          left: Math.max(0, amount - (Number(p?.creditUsed) || 0)),
-          expiresAt: parseVendorDate(p?.expiredTime),
+          left: Math.max(0, amount - used),
+          expiresAt: parseVendorDate(p?.expiredTime ?? p?.expired_time),
         })
       }
     } catch {
@@ -119,9 +141,9 @@ export function parseVendorDate(value) {
 }
 
 /** 模型内置目录（账号自己的），解析失败给 null。 */
-export async function readBuiltinModels(cred) {
+export async function readBuiltinModels(cred, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "GET", MODEL_BUILTIN_URL, undefined, { extraHeaders: { "content-type": "application/json" } })
+const r = await signedRequest(cred, "GET", MODEL_BUILTIN_URL, undefined, { extraHeaders: { "content-type": "application/json" }, fetcher })
     if (!r.ok || !r.json) return null
     const rows = Array.isArray(r.json.models) ? r.json.models : Array.isArray(r.json.data?.models) ? r.json.data.models : []
     if (!rows.length) return null
@@ -139,9 +161,9 @@ export async function readBuiltinModels(cred) {
 // ═══ 免费额度（benefit）══════════════════════════════════════════
 
 /** 领取今日免费额度（POST /api/v1/benefit/claim，空 body），幂等。 */
-export async function claimBenefit(cred) {
+export async function claimBenefit(cred, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "POST", BENEFIT_CLAIM_URL, "{}")
+const r = await signedRequest(cred, "POST", BENEFIT_CLAIM_URL, "{}", { fetcher })
     const code = String(r.json?.error_code ?? `HTTP ${r.status}`)
     return { ok: code === BENEFIT_OK, code, message: r.json?.error_msg ?? "" }
   } catch (e) {
@@ -150,9 +172,9 @@ export async function claimBenefit(cred) {
 }
 
 /** 免费 token 池余额（GET /api/v1/user/tokens/balance）；读不到给 undefined。 */
-export async function benefitBalance(cred) {
+export async function benefitBalance(cred, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "GET", BENEFIT_BALANCE_URL)
+const r = await signedRequest(cred, "GET", BENEFIT_BALANCE_URL, undefined, { fetcher })
     if (!r.ok || !r.json) return undefined
     return {
       balance: Number(r.json.balance) || 0,
@@ -165,28 +187,36 @@ export async function benefitBalance(cred) {
 
 // ═══ 每日签到（每日领取）════════════════════════════════════════
 
-/** 「每日领取」活动列表（USER_LOGIN + 标题含 签到/每日），失败给 { error }。 */
-export async function dailyCampaigns(cred) {
+/**
+ * 「活动福利」清单（`/v1/ops/delivery?channel=IDE`）。
+ *
+ * 两个实测坑（2026-12-08/10 复现）：
+ * 1. 数据在 `data.items`，不是顶层 `items` —— 只读顶层永远得到空数组，
+ *    签到每天静默返回「当前没有每日领取活动」，白丢当天额度。
+ * 2. 领所有 `claimable === true` 的活动（每日签到 + 一次性福利）；
+ *    `claimable:false` 的是「需学生/实名认证」「已领」「已到账」，跳过。
+ *    认证类活动（STUDENT_CERTIFIED）直连 claim 会被服务端回
+ *    `40001 该活动类型需要先通过触发接口激活`，所以只认 claimable。
+ */
+export async function dailyCampaigns(cred, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "GET", OPS_DELIVERY_URL)
+const r = await signedRequest(cred, "GET", OPS_DELIVERY_URL, undefined, { fetcher })
     if (!r.ok || !r.json) return { error: `活动列表读取失败：HTTP ${r.status}` }
-    const items = Array.isArray(r.json?.items) ? r.json.items : []
-    return {
-      items: items.filter(
-        (it) =>
-          it?.type === DAILY_CHECKIN_TYPE &&
-          /签到|每日/.test(String(it?.title ?? "")),
-      ),
-    }
+    const items = Array.isArray(r.json?.data?.items)
+      ? r.json.data.items
+      : Array.isArray(r.json?.items)
+        ? r.json.items
+        : []
+    return { items: items.filter((it) => it?.claimable === true) }
   } catch (e) {
     return { error: `活动列表读取失败：${e?.message ?? e}` }
   }
 }
 
 /** 领取一个活动项；{campaignId, channel}。失败给 { ok:false, message }。 */
-export async function claimCampaign(cred, campaignId) {
+export async function claimCampaign(cred, campaignId, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "POST", OPS_CLAIM_URL, { campaignId, channel: OPS_CHANNEL })
+const r = await signedRequest(cred, "POST", OPS_CLAIM_URL, { campaignId, channel: OPS_CHANNEL }, { fetcher })
     if (!r.ok) return { ok: false, code: String(r.json?.code ?? r.status), message: r.json?.message ?? `HTTP ${r.status}` }
     return { ok: true, data: r.json }
   } catch (e) {
@@ -195,9 +225,9 @@ export async function claimCampaign(cred, campaignId) {
 }
 
 /** 确认一笔领取（benefit.id 存在才需要）；不确认积分会一直 pending。 */
-export async function confirmCampaign(cred, campaignId) {
+export async function confirmCampaign(cred, campaignId, fetcher = globalThis.fetch) {
   try {
-    const r = await signedRequest(cred, "POST", OPS_CONFIRM_URL, { campaignId })
+const r = await signedRequest(cred, "POST", OPS_CONFIRM_URL, { campaignId }, { fetcher })
     return r.ok
   } catch {
     return false

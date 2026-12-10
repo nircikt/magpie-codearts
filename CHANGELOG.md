@@ -1,5 +1,49 @@
 # 更新记录
 
+## 0.3.3 — 2026-12-10
+
+**全量自检后的修复批：签到白丢 100 分、余额窗口空白、登录两天就掉线**
+
+对照 `magpie` 插件契约与上游实现逐条核过，本轮修掉的都是「面板上看不出来、但每天在损失」的问题。
+
+- **签到一直没生效（最严重）**：`/v1/ops/delivery` 的数据在 `data.items`，代码只读顶层
+  `items`，于是永远拿到空数组，每天静默返回「当前没有每日领取活动」——每天白丢 100 积分。
+  同时过滤条件从「只认 `USER_LOGIN` + 标题含签到」改为「领所有 `claimable === true`」，
+  每日签到与一次性福利一起领；`claimable:false`（需学生/实名认证、已领）照旧跳过。
+  实测：修前 `{"items":[]}`；修后返回 campaign 34，实跑 `claimed 每日签到领100积分 +100 积分`，
+  余额 5958.92 → 6058.70。
+- **余额窗口全部空白**：`/snap-manager/v1/package/credit/page` 在当前环境回 `APIG.0101 404`
+  （API 未发布），而窗口只从该接口的批次生成 → 卡片上没有任何额度条。现在窗口直接取
+  `statistics/plugin` 的 `package_credit_amount/_remain/_expiring_amount`（总积分/基础包/
+  按需包/赠送包，只有「总积分」参与路由，其余 `aside`），批次降级为「补到期时间」，
+  接口挂了余额照常显示；404 记 1 小时负缓存，不再每次读额度都白跑请求。
+- **登录两天就掉线**：CodeArts 的 refresh_token 是一次性的，此前 loader 里并发刷新会让
+  后到的请求撞 `STS5.1806 'the refresh token has been used'`，账号被标已退出。
+  现在补上 `auth.refresh`（宿主单飞入口，返回值按合并语义写回），并由 `refreshOnce` 提供
+  **跨进程单飞**：文件锁 + 60 秒内同 token 结果复用 + 锁超时接管，内存 Map 拦不住的并发也安全。
+- **续期换掉会话槽**：`credentialFromTokenResponse` 每次刷新都新生成 `session_id`，
+  而它决定 `x-ot-session-id`——续期一次就换一个会话槽，一分钟几次就把账号的 3 个槽占满
+  （`TM.00001041`）。现在续期沿用旧 `session_id`。
+- **协议对齐上游**（这四条决定「能不能跑通」）：
+  - 大陆站任何非空 `stop` 都被网关 400（`InferHub.001001005.400`）→ 一律删除；
+  - GLM 系带 tools 时注入 `tool_stream:true`，否则参数攒到最后一次性发、60s 空闲被断流；
+  - 工具名 >64 字符按 `前55_hash8` 截断，且覆盖 `tool_choice`、历史 `tool_calls`、
+    `role:tool` 的 name；回复流里分片到达的短名再拼回原名（只在真的截断过时才重打包）；
+  - 模型不接受 `thinking`/`tool_stream`/`reasoning_effort` 时（400）去掉该参数重发一次。
+- **错误分类**：`403 TM.00000001`（WAF「网络繁忙」）→ 503 + `kept`，不再让好账号被当失效；
+  内容审核 `InferHub.ModelArts.81011` → 400 `content_filter` + `kept`，且先于 401/403 判；
+  `APIG.0602`（STS 临时凭据过期，是 400 不是 401）也触发续期。
+- **请求体 >12MB 本地就 413**：此前要等 APIG 收完 12MB 再回 401 `body too large`
+  （伪装成签名错，实测约 30 秒）。
+- **模型条目**：补 `free`（免费模型不再按付费计权）与 `toolcall`（动态目录用无下划线拼写，
+  只写 `tool_call` 在 `provider.models()` 里会被静默当 false）。
+- **契约合规**：`config()` 改 `??=`（不覆盖用户改过的模型开关）；`signedRequest` /
+  `usage` / `checkin` / OfficeAce V11 / MaaS 全部改用宿主注入的 `options.fetch`；
+  `package.json` 补 `magpie.summary`、`files` 补 `opencode.mjs`/`opencode2.mjs`、加 `npm test`。
+- 签到：全部为「已领/不可领」时不再谎报 `claimed`（初值改 `done`）。
+- 测试 41 例全绿（新增 `tests/protocol.test.mjs` 9 例：stop/tool_stream/工具名截断与回填/
+  WAF 与审核分类/413/free 与 toolcall/refresh 单飞）。
+
 ## 0.3.2 — 2026-12-08
 
 **修复「插件用不了 / 空回复」：benefit 误路由 + 厂商错误帧被吞**
