@@ -26,6 +26,15 @@ export const FIRST_FRAME_TIMEOUT_MS = (() => {
   return Number.isFinite(n) && n > 0 ? n : 30_000
 })()
 
+/** 首帧之后的空闲看门狗：上游挂死（出过帧但不再发）时不能陪它等到宿主超时。 */
+export const IDLE_STREAM_MS = (() => {
+  const n = Number(process.env.MAGPIE_CODEARTS_IDLE_MS)
+  return Number.isFinite(n) && n > 0 ? n : 60_000
+})()
+
+/** 连接阶段超时：只保「等响应头」，响应头一到就清掉（���能连长流一起掐）。 */
+export const CONNECT_TIMEOUT_MS = 30_000
+
 /** `codearts/xxx` → `xxx`（上游只认裸 id）。 */
 export function upstreamModelId(model) {
   const s = String(model ?? "").trim()
@@ -63,11 +72,7 @@ export function reshapeChatBody(parsed, { thinking = true } = {}) {
 
   // 大陆站对任何非空 `stop` 一律 400 InferHub.001001005.400 —— 直接删，
   // 让「能跑」优先于「能停」（上游同样处理）。
-  if (body.stop !== undefined) {
-    const keep = Array.isArray(body.stop) ? body.stop.filter((s) => typeof s === "string" && s.trim()) : []
-    if (keep.length) delete body.stop
-    else delete body.stop
-  }
+  delete body.stop
 
   // GLM 系 + 带 tools：上游把工具参数攒到最后一次性发，网关 60s 空闲会断流。
   // 注入 tool_stream 让它边生成边发；模型不接受时 sendChat 会去掉重发。
@@ -206,8 +211,9 @@ export function restoreToolNamesInStream(response, map) {
 /** SSE 文本 → 事件数组（data: 行，[DONE] 收尾）。 */
 export function parseSse(text) {
   const events = []
-  for (const block of String(text ?? "").split(/\n\n+/)) {
-    for (const line of block.split(/\n/)) {
+  // CRLF 兼容：上游/代理可能把空行发成 \r\n\r\n，只认 \n\n 会整段解析不出帧
+  for (const block of String(text ?? "").split(/\r?\n\r?\n+/)) {
+    for (const line of block.split(/\r?\n/)) {
       if (!line.startsWith("data:")) continue
       const data = line.slice(5).trim()
       if (!data) continue
@@ -231,6 +237,7 @@ export function foldAnswer(events, model) {
   const toolCalls = []
   let usage = null
   let finish = "stop"
+  let sawFinish = false
   for (const ev of events) {
     if (ev.done) break
     const j = ev.json
@@ -247,8 +254,13 @@ export function foldAnswer(events, model) {
         if (tc?.function?.arguments) cur.function.arguments += tc.function.arguments
       }
     }
-    if (choice.finish_reason) finish = choice.finish_reason
+    if (choice.finish_reason) {
+      finish = choice.finish_reason
+      sawFinish = true
+    }
   }
+  // 上游没给 finish 帧但折出了工具调用：finish 必须是 tool_calls，否则调用方不会执行工具
+  if (!sawFinish && toolCalls.length) finish = "tool_calls"
   return {
     id: `chatcmpl-${randomHex(8)}`,
     object: "chat.completion",
@@ -319,10 +331,10 @@ function emptyStreamError({ model, elapsedMs, dataFrames, contentBytes, reasonin
 
 /** 累积缓冲区 → 完整 SSE 事件（半行留到下次）。 */
 function drainBlocks(state, onJson) {
-  const parts = state.buf.split(/\n\n+/)
+  const parts = state.buf.split(/\r?\n\r?\n+/)
   state.buf = parts.pop() ?? ""
   for (const block of parts) {
-    for (const line of block.split("\n")) {
+    for (const line of block.split(/\r?\n/)) {
       const t = line.trim()
       if (!t.startsWith("data:")) continue
       const data = t.slice(5).trim()
@@ -451,7 +463,36 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
       ;(async () => {
         try {
           for (;;) {
-            const { done, value } = await reader.read()
+            // 空闲看门狗：每收到一段字节重新计时；IDLE_STREAM_MS 无字节 = 上游挂死
+            let idleTimer
+            const idle = new Promise((_, reject) => {
+              idleTimer = setTimeout(() => reject(Object.assign(new Error("stream idle"), { idle: true })), IDLE_STREAM_MS)
+              idleTimer.unref?.()
+            })
+            let chunk
+            try {
+              chunk = await Promise.race([reader.read(), idle])
+            } catch (e) {
+              if (e?.idle) {
+                try {
+                  await reader.cancel()
+                } catch {
+                  // 已断就算了
+                }
+                if (log) log("warn", `CodeArts ${model} 流空闲 ${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据，已中断上游`)
+                controller.error(
+                  Object.assign(new Error(`CodeArts ${model} 流中断：${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据（上游挂死）`), {
+                    status: 502,
+                    diag: { ...stats, kind: "stream_idle", elapsedMs: Date.now() - t0 },
+                  }),
+                )
+                return
+              }
+              throw e
+            } finally {
+              clearTimeout(idleTimer)
+            }
+            const { done, value } = chunk
             if (done) break
             controller.enqueue(value)
             state.buf += dec.decode(value, { stream: true })
@@ -569,6 +610,7 @@ export async function sendChat({
   firstFrameMs = FIRST_FRAME_TIMEOUT_MS,
   names = null,
   log,
+  signal,
 }) {
   // 只序列化一次：签名与发送必须是同一串字节，否则 x-sdk-content-sha256 对不上
   const buildPayload = (b) => utf8(JSON.stringify(b))
@@ -609,7 +651,18 @@ export async function sendChat({
 
     let res
     for (let attempt = 0; ; attempt++) {
-      res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error" })
+      if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { status: 499, signIn: "kept" })
+      // 调用方取消要真正传到上游 fetch，否则上游继续生成继续计费；
+      // 连接超时只保响应头阶段，头一到就清 timer（AbortSignal.timeout 会连长流一起掐）。
+      const ctl = new AbortController()
+      const onAbort = () => ctl.abort(signal.reason)
+      signal?.addEventListener("abort", onAbort, { once: true })
+      const timer = setTimeout(() => ctl.abort(Object.assign(new Error("连接 CodeArts 上游超时"), { timeout: true })), CONNECT_TIMEOUT_MS)
+      try {
+        res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error", signal: ctl.signal })
+      } finally {
+        clearTimeout(timer)
+      }
       if (res.ok || attempt >= 5) break
       const text = await res.clone().text().catch(() => "")
       if (!SESSION_BUSY.test(text)) break

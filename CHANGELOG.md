@@ -1,5 +1,27 @@
 # 更新记录
 
+## 0.3.5 — 2026-12-10
+
+**全面自检（第二批）：OA 模型密钥被拒不再把 CodeArts 账号标失效 + 10 项静默故障**
+
+- **P0 OA 聊天裸 401 会登出整个账号**：`APIG.1009 AppKey or AppSecret is invalid` 来自 MaaS 网关的
+  Basic 对子（与 OAuth/STS 登录态无关），原样透传 401 会让 magpie 把同一张卡片上的 CodeArts
+  账号标成「已退出登录」。现在归类为 403 + `X-Magpie-Sign-In: kept`，并在报错前做一次
+  「STS 续期 → 重新下发 Basic 对子 → 指纹变了才重发」的自愈（指纹没变不重发）。
+- **续期/补 MaaS 凭据写回改为合并**：`client.auth.set` 是整体替换，原来整份覆盖会丢账号别名、
+  uid 和 OA 字段。现在 `{...旧记录, ...新凭据}` 并保留别名。
+- **OA 凭据落盘缓存**：MaaS Basic 对子补一次写进 `codearts-maas.json`（6h），
+  冷启动不再每次白跑一次 CLAW 权限校验；权限接口没下发 key 时自动走
+  `client-subscription`（OfficeAce 客户端「接入模型」同款端点）补发。
+- **OA 模型带 `codearts/` 前缀时改走 MaaS 分支**：原来前缀没归一，会落进 CodeArts 签名路径。
+- **取消请求真正传到上游**：`signal` 一路传到 fetch，用户中断后上游不再继续生成计费；
+  连接阶段 30s 超时只保响应头，不掐长流。
+- **首帧后空闲看门狗**：出过帧但上游挂死时 60s 中断（`MAGPIE_CODEARTS_IDLE_MS` 可调）。
+- **CRLF SSE 兼容**：`\r\n\r\n` 分帧不再静默丢帧（代理返回 CRLF 时整段无内容）。
+- **签到走宿主 fetcher**：原来签到绕过宿主代理/传输层直连全局 fetch。
+- **工具调用兜底**：上游没给 finish 帧但折出 tool_calls 时，`finish_reason` 补 `tool_calls`。
+- **免费余额 60s 缓存**：每次读卡都问一遍 `/tokens/balance` 的往返省掉。
+- 删除两处恒真假条件死代码；测试 41 → 51 例，全绿。
 ## 0.3.4 — 2026-12-10
 
 **卡片可读性 + 免费额度判定提速**

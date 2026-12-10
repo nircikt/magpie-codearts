@@ -171,15 +171,22 @@ const r = await signedRequest(cred, "POST", BENEFIT_CLAIM_URL, "{}", { fetcher }
   }
 }
 
-/** 免费 token 池余额（GET /api/v1/user/tokens/balance）；读不到给 undefined。 */
+/** 免费 token 池余额（GET /api/v1/user/tokens/balance）；读不到给 undefined。
+ * 60s 缓存：usage() 每次读卡都问一遍余额是白跑往返（额度变化以分钟计）。 */
+const benefitBalanceCache = new Map() // ak -> { at, value }
 export async function benefitBalance(cred, fetcher = globalThis.fetch) {
+  const key = String(cred?.access_key_id ?? "")
+  const hit = benefitBalanceCache.get(key)
+  if (hit && Date.now() - hit.at < 60_000) return hit.value
   try {
-const r = await signedRequest(cred, "GET", BENEFIT_BALANCE_URL, undefined, { fetcher })
+    const r = await signedRequest(cred, "GET", BENEFIT_BALANCE_URL, undefined, { fetcher })
     if (!r.ok || !r.json) return undefined
-    return {
+    const value = {
       balance: Number(r.json.balance) || 0,
       token: String(r.json.token ?? r.json.benefit_token ?? "").slice(0, 40),
     }
+    benefitBalanceCache.set(key, { at: Date.now(), value })
+    return value
   } catch {
     return undefined
   }

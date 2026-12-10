@@ -1,0 +1,223 @@
+// 2026-12-10 全面自检回归：每条对应一个本轮实测/审计发现的 bug。
+// 空闲看门狗用环境变量缩短档期（模块导入时读 env，本文件独立进程）。
+process.env.MAGPIE_CODEARTS_IDLE_MS = "400"
+process.env.MAGPIE_CODEARTS_FIRST_FRAME_MS = "2000"
+
+import assert from "node:assert/strict"
+import { generateKeyPairSync } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import test from "node:test"
+
+const { parseSse, foldAnswer, guardUpstreamStream, sendChat } = await import("../src/chat.mjs")
+const { maasChat, basicFingerprint } = await import("../src/officeace.mjs")
+const { runDailyCheckin } = await import("../src/checkin.mjs")
+const { CodeArtsPlugin } = await import("../index.mjs")
+
+const sseFrame = (obj) => `data: ${JSON.stringify(obj)}\n\n`
+const contentSse = (text = "好") =>
+  sseFrame({ choices: [{ delta: { content: text } }] }) + sseFrame({ choices: [{ delta: {}, finish_reason: "stop" }] }) + "data: [DONE]\n\n"
+
+const streamOf = (chunks, { stall = false } = {}) =>
+  new ReadableStream({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(new TextEncoder().encode(c))
+      if (!stall) controller.close()
+      // stall: 故意不 close，模拟上游出过帧后挂死
+    },
+  })
+
+test("CRLF 流：\\r\\n\\r\\n 空行也要解析出帧（只认 \\n\\n 会整段静默）", async () => {
+  const crlf = contentSse().replace(/\n\n/g, "\r\n\r\n")
+  assert.ok(parseSse(crlf).some((e) => e.json?.choices), "parseSse 应认出 CRLF 帧")
+  const res = new Response(streamOf([crlf]), { headers: { "content-type": "text/event-stream" } })
+  const { stats } = await guardUpstreamStream(res, { model: "GLM-5.2" })
+  assert.ok(stats.dataFrames >= 1, "看门狗应把 CRLF 帧当内容")
+})
+
+test("首帧后空闲看门狗：上游挂死时中断流并报错，不陪等到宿主超时", async () => {
+  const res = new Response(streamOf([sseFrame({ choices: [{ delta: { content: "x" } }] })], { stall: true }), {
+    headers: { "content-type": "text/event-stream" },
+  })
+  const { response } = await guardUpstreamStream(res, { model: "GLM-5.2" })
+  const reader = response.body.getReader()
+  await reader.read() // 首帧
+  await assert.rejects(reader.read(), (e) => /流中断|无数据|idle/i.test(e.message), "空闲超时必须把错误送进流")
+})
+
+test("调用方取消必须传到上游 fetch（否则上游继续生成继续计费）", async () => {
+  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "T" }
+  let seenSignal
+  const fetcher = async (url, init) => {
+    seenSignal = init.signal
+    return new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true })
+    })
+  }
+  const ctl = new AbortController()
+  const p = sendChat({ cred, body: { model: "GLM-5.2", messages: [{ role: "user", content: "hi" }], stream: true }, callerStream: true, fetcher, signal: ctl.signal })
+  await new Promise((r) => setTimeout(r, 50))
+  assert.ok(seenSignal, "fetch 必须收到 signal")
+  ctl.abort()
+  await assert.rejects(p)
+  // 已 abort 的 signal：不再发请求
+  await assert.rejects(
+    sendChat({ cred, body: { model: "GLM-5.2", messages: [] }, callerStream: true, fetcher, signal: ctl.signal }),
+    (e) => e.status === 499,
+  )
+})
+
+const oaCred = { access_key_id: "AK", secret_access_key: "SK", security_token: "T", model_app_key: "K1", model_app_secret: "S1", maas_base_url: "gw.example" }
+
+test("OA APIG.1009：续期换发后指纹变了才重发；重发成功即 200", async () => {
+  let calls = 0
+  const fetcher = async () => {
+    calls++
+    if (calls === 1) return Response.json({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }, { status: 401 })
+    return Response.json({ choices: [{ message: { role: "assistant", content: "好" }, finish_reason: "stop" }] })
+  }
+  const res = await maasChat(oaCred, JSON.stringify({ model: "glm-5.3", stream: false, messages: [] }), {
+    fetcher,
+    callerStream: false,
+    renew: async () => ({ ...oaCred, model_app_secret: "S2" }),
+  })
+  assert.equal(calls, 2, "指纹变了必须重发一次")
+  assert.equal(res.status, 200)
+})
+
+test("OA APIG.1009：指纹没变不重发，转 403 + kept（绝不把 CodeArts 账号标失效）", async () => {
+  let calls = 0
+  const fetcher = async () => {
+    calls++
+    return Response.json({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }, { status: 401 })
+  }
+  const res = await maasChat(oaCred, JSON.stringify({ model: "glm-5.3", stream: false, messages: [] }), {
+    fetcher,
+    callerStream: false,
+    renew: async () => ({ ...oaCred }),
+  })
+  assert.equal(calls, 1, "指纹没变重发注定同一个拒绝")
+  assert.equal(res.status, 403)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.notEqual(basicFingerprint(oaCred), basicFingerprint({ ...oaCred, model_app_secret: "S2" }))
+})
+
+test("OA 200 + JSON 错误信封：归一成错误响应，不当正文透传", async () => {
+  const fetcher = async () => Response.json({ error: { code: "ModelArts.81004", message: "not enabled" } })
+  const res = await maasChat(oaCred, JSON.stringify({ model: "glm-5.3", stream: false, messages: [] }), { fetcher, callerStream: false })
+  assert.ok(res.status >= 400)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("foldAnswer：上游没给 finish 帧但折出工具调用 → finish_reason=tool_calls", () => {
+  const events = parseSse(sseFrame({ choices: [{ delta: { tool_calls: [{ index: 0, id: "c1", function: { name: "get_weather", arguments: "{}" } }] } }] }) + "data: [DONE]\n\n")
+  const json = foldAnswer(events, "glm-5.3-flash")
+  assert.equal(json.choices[0].finish_reason, "tool_calls")
+  assert.equal(json.choices[0].message.tool_calls[0].function.name, "get_weather")
+})
+
+test("签到走注入的 fetcher（宿主代理/传输不被绕过）", async () => {
+  let calls = 0
+  const fetcher = async () => {
+    calls++
+    return Response.json({ data: { items: [] } })
+  }
+  const r = await runDailyCheckin({ access_key_id: "AK", secret_access_key: "SK", security_token: "T" }, fetcher)
+  assert.ok(calls >= 1, "签到必须用传进来的 fetcher")
+  assert.equal(r.outcome, "inactive")
+})
+
+// ═══ 插件装配层：被动续期合并写回 + OA 前缀归一 ═══════════════════
+
+const testCred = () => {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" })
+  return {
+    access_key_id: "AK",
+    secret_access_key: "SK",
+    security_token: "OLD",
+    refresh_token: "one-shot",
+    expires_at: "2030-01-01T00:00:00Z",
+    code_verifier: "v",
+    dpop_private_key_jwk: privateKey.export({ format: "jwk" }),
+    session_id: "sess",
+  }
+}
+
+const withTempCache = async (t, fn) => {
+  const dir = mkdtempSync(join(tmpdir(), "codearts-audit-"))
+  const prev = process.env.MAGPIE_CACHE_DIR
+  process.env.MAGPIE_CACHE_DIR = dir
+  try {
+    await fn(dir)
+  } finally {
+    if (prev === undefined) delete process.env.MAGPIE_CACHE_DIR
+    else process.env.MAGPIE_CACHE_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test("被动续期写回是合并：别名/uid/自定义字段不能丢（client.auth.set 是替换语义）", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = testCred()
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000, accountId: "iam::x", uid: "iam::x", name: "我的别名", custom: "keep-me" }
+    let saved
+    let chatCalls = 0
+    const fetcher = async (url, init = {}) => {
+      if (String(url).includes("/v1/oauth2/tokens")) {
+        return Response.json({
+          access_token: "NEW",
+          refresh_token: "rotated",
+          expires_in: 7200,
+          credentials: { access_key_id: "AK", secret_access_key: "SK", security_token: "NEW", expiration: "2030-01-01T00:00:00Z" },
+        })
+      }
+      chatCalls++
+      if (chatCalls === 1) return Response.json({ error_code: "APIG.0602", error_msg: "security token has expired" }, { status: 400 })
+      return new Response(contentSse("续期后通了"), { headers: { "content-type": "text/event-stream" } })
+    }
+    const plugin = await CodeArtsPlugin(
+      { client: { app: { log: async () => {} }, auth: { list: async () => [record], set: async ({ body }) => { saved = body } } }, magpie: null },
+      { fetch: fetcher },
+    )
+    const loader = await plugin.auth.loader(async () => record)
+    const res = await loader.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.2", messages: [{ role: "user", content: "hi" }], stream: false }),
+    })
+    assert.equal(res.status, 200)
+    assert.ok(saved, "续期成功必须写回宿主")
+    assert.equal(saved.name, "我的别名", "用户别名不能被续期覆盖")
+    assert.equal(saved.uid, "iam::x")
+    assert.equal(saved.custom, "keep-me", "记录上的其它字段必须保留")
+    assert.equal(JSON.parse(saved.access).security_token, "NEW")
+    assert.equal(saved.refresh, "rotated")
+  })
+})
+
+test("OA 模型带 codearts/ 前缀进来也要走 MaaS 分支（不能落进 CodeArts 签名路径）", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = testCred()
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000 }
+    const hosts = []
+    const fetcher = async (url) => {
+      hosts.push(new URL(String(url)).host)
+      if (String(url).includes("client-permission-validate")) {
+        return Response.json({ subscription: { model_info: { model_auth_info: { model_app_key: "K1", model_app_secret: "S1" }, model_api_url_base: "gw.example" } } })
+      }
+      return Response.json({ choices: [{ message: { role: "assistant", content: "办公通了" }, finish_reason: "stop" }] })
+    }
+    const plugin = await CodeArtsPlugin(
+      { client: { app: { log: async () => {} }, auth: { list: async () => [record], set: async () => {} } }, magpie: null },
+      { fetch: fetcher },
+    )
+    const loader = await plugin.auth.loader(async () => record)
+    const res = await loader.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "codearts/officeace-glm-5.3-flash", messages: [{ role: "user", content: "hi" }], stream: false }),
+    })
+    assert.equal(res.status, 200)
+    assert.ok(hosts.includes("gw.example"), `OA 请求必须打到 MaaS 网关，实际：${hosts.join(",")}`)
+    assert.equal(hosts.includes("snap-access.cn-north-4.myhuaweicloud.com"), false, "OA 请求不能走 CodeArts 签名上游")
+  })
+})

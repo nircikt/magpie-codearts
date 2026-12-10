@@ -4,9 +4,9 @@
 //   CLAW  https://agentarts.cn-southwest-2.myhuaweicloud.com  权限校验，MaaS appKey 在其后面
 //   SUB   https://officeace.cn-southwest-2.huaweicloud-agentarts.com  订阅/积分（V11 签名）
 //   MaaS  https://api.modelarts-maas.com  模型目录与聊天（Basic 认证）
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
 import { utf8, beijingDay } from "./util.mjs"
 import { signRequestHuawei } from "./sign.mjs"
 import { signV11 } from "./v11.mjs"
@@ -129,19 +129,101 @@ const res = await fetcher(url, { method: "GET", headers, redirect: "error", sign
   return {
     model_app_key: typeof auth?.model_app_key === "string" ? auth.model_app_key : "",
     model_app_secret: typeof auth?.model_app_secret === "string" ? auth.model_app_secret : "",
+    maas_api_key: typeof auth?.maas_api_key === "string" ? auth.maas_api_key : "",
     maas_base_url: typeof info?.model_api_url_base === "string" ? info.model_api_url_base : "",
   }
 }
 
-/** 给凭据补 MaaS 字段（每账号 6 小时一次，best effort）。 */
-export async function withMaas(cred, fetcher = globalThis.fetch) {
-  if (cred.model_app_key) return cred
+/**
+ * 「接入模型」：POST /v1/claw/client-subscription（x-subscription-type: v2）。
+ * 这是 OfficeAce 客户端「模型 → 接入模型」背后让密钥在网关生效的那一步；
+ * 权限接口没下发 model_info、或 Basic 对被网关拒（APIG.1009）时补一次。
+ */
+export async function subscribeMaas(cred, fetcher = globalThis.fetch) {
+  const url = `${OA_CLAW_BASE}/v1/claw/client-subscription`
+  const payload = utf8("{}")
+  const signed = await signRequestHuawei(
+    cred.access_key_id,
+    cred.secret_access_key,
+    cred.security_token,
+    "POST",
+    url,
+    payload,
+    { "content-type": "application/json;charset=utf8", "x-subscription-type": "v2" },
+  )
+  const headers = new Headers()
+  signed.forEach((v, k) => {
+    if (k !== "host") headers.set(k, v)
+  })
+  const res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) })
+  if (!res.ok) throw new Error(`OfficeAce 接入模型失败：HTTP ${res.status}`)
+  const body = await res.json().catch(() => null)
+  const info = body?.model_info ?? body?.subscription?.model_info
+  const auth = info?.model_auth_info
+  return {
+    model_app_key: typeof auth?.model_app_key === "string" ? auth.model_app_key : "",
+    model_app_secret: typeof auth?.model_app_secret === "string" ? auth.model_app_secret : "",
+    maas_api_key: typeof auth?.maas_api_key === "string" ? auth.maas_api_key : "",
+    maas_base_url: typeof info?.model_api_url_base === "string" ? info.model_api_url_base : "",
+  }
+}
+
+/** Basic 对子指纹：续期后指纹没变 ⇒ 重发注定同一个拒绝（上游 PR #1246 语义）。 */
+export const basicFingerprint = (cred) =>
+  `${cred?.model_app_key ?? ""}:${cred?.model_app_secret ?? ""}:${maasBase(cred ?? {})}`
+
+// MaaS 凭据落盘缓存：magpie 每请求冷启动插件宿主，内存 Map 跨实例不共享，
+// 不落盘就等于每次 OA 请求都白跑一次 CLAW 往返。
+function maasCacheFile() {
+  return join(process.env.MAGPIE_CACHE_DIR || join(homedir(), ".cache", "magpie"), "codearts-maas.json")
+}
+function readMaasDisk(key) {
+  try {
+    const all = JSON.parse(readFileSync(maasCacheFile(), "utf8"))
+    const hit = all?.[key]
+    if (hit && hit.info?.model_app_key && Date.now() - Number(hit.at ?? 0) < 6 * 3600_000) return hit.info
+  } catch {
+    // 没有缓存就读云端
+  }
+  return null
+}
+function writeMaasDisk(key, info) {
+  try {
+    const file = maasCacheFile()
+    mkdirSync(dirname(file), { recursive: true })
+    let all = {}
+    try {
+      all = JSON.parse(readFileSync(file, "utf8")) ?? {}
+    } catch {
+      all = {}
+    }
+    all[key] = { at: Date.now(), info }
+    const tmp = `${file}.tmp-${process.pid}`
+    writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 })
+    renameSync(tmp, file)
+  } catch {
+    // 写不进去只是下次多问一遍云端
+  }
+}
+
+/** 给凭据补 MaaS 字段（每账号 6 小时一次，best effort；force 跳过缓存）。 */
+export async function withMaas(cred, fetcher = globalThis.fetch, { force = false } = {}) {
+  if (cred.model_app_key && !force) return cred
   const identity = cred.session_id || cred.access_key_id
-  const hit = maasCache.get(identity)
-  if (hit && Date.now() - hit.at < 6 * 3600_000) return { ...cred, ...hit.info }
-const info = await fetchMaasInfo(cred, fetcher).catch(() => null)
+  if (!force) {
+    const hit = maasCache.get(identity)
+    if (hit && Date.now() - hit.at < 6 * 3600_000) return { ...cred, ...hit.info }
+    const disk = readMaasDisk(String(cred.access_key_id ?? ""))
+    if (disk) {
+      maasCache.set(identity, { at: Date.now(), info: disk })
+      return { ...cred, ...disk }
+    }
+  }
+  let info = await fetchMaasInfo(cred, fetcher).catch(() => null)
+  if (!info?.model_app_key) info = await subscribeMaas(cred, fetcher).catch(() => null)
   if (!info?.model_app_key) return cred
   maasCache.set(identity, { at: Date.now(), info })
+  writeMaasDisk(String(cred.access_key_id ?? ""), info)
   return { ...cred, ...info }
 }
 
@@ -290,8 +372,16 @@ const res = await fetcher(`${base}${OA_MODELS_PATH}`, {
   }
 }
 
-/** 一次 MaaS 聊天：Bearer → Basic，去 provider 前缀。 */
-export async function maasChat(cred, bodyText, { url, signal, fetcher = globalThis.fetch } = {}) {
+/** 一次 MaaS 聊天：Bearer → Basic，去 provider 前缀。
+ *
+ * 错误分类铁律（上游 issue #59 / PR #1246 实测）：
+ * - `APIG.1009 AppKey or AppSecret is invalid` 是**模型密钥**被拒，与 OAuth/STS 登录态无关。
+ *   裸 401 透传会让 magpie 把整个 CodeArts 账号标成「已退出登录」——跨产品误伤。
+ *   这里一律转 403 + `X-Magpie-Sign-In: kept`，并先「续期一次再重发」：
+ *   华为在续期/接入时会换发 Basic 对子，指纹变了重发才有意义，没变重发注定同一个拒绝。
+ * - 200 + JSON 错误信封也要归一，不能当正文透传。
+ */
+export async function maasChat(cred, bodyText, { url, signal, fetcher = globalThis.fetch, renew, callerStream = true } = {}) {
   const parsed = (() => {
     try {
       return JSON.parse(bodyText)
@@ -300,15 +390,74 @@ export async function maasChat(cred, bodyText, { url, signal, fetcher = globalTh
     }
   })()
   if (parsed && typeof parsed.model === "string") {
-    parsed.model = parsed.model.replace(/^officeace\//, "")
+    parsed.model = parsed.model.replace(/^officeace\//, "").replace(/^codearts\/officeace-/, "")
     bodyText = JSON.stringify(parsed)
   }
   const target = url || `${maasBase(cred)}${OA_CHAT_PATH}`
-return fetcher(target, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: basicAuth(cred) },
-    body: bodyText,
-    ...(signal ? { signal } : {}),
-    redirect: "error",
-  })
+  const call = (c) =>
+    fetcher(target, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: basicAuth(cred),
+        // 网关按 UA 判第三方客户端；node/undici 默认 UA 会吃 403 TM.00000001
+        "user-agent": OA_UA,
+      },
+      body: bodyText,
+      ...(signal ? { signal } : {}),
+      redirect: "error",
+    })
+
+  let res = await call(cred)
+  if (!res.ok) {
+    const text = await res.clone().text().catch(() => "")
+    const basicRejected = res.status === 401 || /APIG\.1009|AppKey or AppSecret/i.test(text)
+    if (basicRejected && typeof renew === "function") {
+      const before = basicFingerprint(cred)
+      const renewed = await renew().catch(() => undefined)
+      if (renewed?.model_app_key && basicFingerprint(renewed) !== before) {
+        const retry = await call(renewed)
+        if (retry.ok) return finishMaas(retry, callerStream, parsed?.model)
+        res = retry
+      }
+    }
+    return maasErrorResponse(res, await res.text().catch(() => ""))
+  }
+  return finishMaas(res, callerStream, parsed?.model)
+}
+
+const OA_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+/** 200 也可能是 JSON 错误信封；非流式调用方拿到 SSE 时折成 chat.completion。 */
+async function finishMaas(res, callerStream, model) {
+  const ct = res.headers.get("content-type") ?? ""
+  if (ct.includes("event-stream")) {
+    if (callerStream) return res
+    const { parseSse, foldAnswer } = await import("./chat.mjs")
+    return Response.json(foldAnswer(parseSse(await res.text()), model))
+  }
+  const text = await res.text()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    json = null
+  }
+  const envelope = json?.error ?? (json?.error_code ? json : null)
+  if (envelope) return maasErrorResponse(res, text)
+  return new Response(text, { status: res.status, headers: { "content-type": ct || "application/json" } })
+}
+
+/** MaaS 错误 → 带 kept 的响应（模型密钥问题绝不标账号失效）。 */
+function maasErrorResponse(res, text) {
+  const basicRejected = /APIG\.1009|AppKey or AppSecret/i.test(text)
+  const status = basicRejected ? 403 : res.status === 401 || res.status === 403 ? 403 : res.status >= 400 ? res.status : 502
+  const hint = basicRejected
+    ? "OfficeAce 模型密钥（AppKey）被网关拒绝，这不是 CodeArts 登录失效。已尝试续期换发密钥；仍被拒时请在 OfficeAce 客户端「模型 → 接入模型」重新接入一次。"
+    : `OfficeAce（华为 MaaS）返回 HTTP ${res.status}`
+  return Response.json(
+    { error: { message: `${hint} ${text.slice(0, 200)}`, type: "provider_error", provider_status: res.status } },
+    { status, headers: { "X-Magpie-Sign-In": "kept", ...(res.headers.get("retry-after") ? { "Retry-After": res.headers.get("retry-after") } : {}) } },
+  )
 }

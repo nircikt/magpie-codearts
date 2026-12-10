@@ -336,22 +336,44 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
             }
             const callerStream = parsed?.stream === true
 
-            // 合并卡片路由：officeace- 前缀的模型走 MaaS 后端（同一账号凭据）
-            if (typeof parsed?.model === "string" && parsed.model.startsWith("officeace-")) {
-              const modelId = parsed.model.slice("officeace-".length)
-              parsed.model = modelId
-              // 强制思考模型不接受 disabled，用 low 档省 token
+            // 合并卡片路由：officeace- 前缀的模型走 MaaS 后端（同一账号凭据）。
+            // 宿主可能带 codearts/ 前缀进来，先归一再判分支，否则 OA 模型会落进 CodeArts 签名路径。
+            const rawModel = typeof parsed?.model === "string" ? parsed.model.replace(/^codearts\//, "") : ""
+            if (rawModel.startsWith("officeace-")) {
+              parsed.model = rawModel.slice("officeace-".length)
+              // 强制思考模型不接�� disabled，用 low 档省 token
               if (parsed.reasoning_effort === undefined) parsed.reasoning_effort = "low"
               if (parsed.thinking === undefined) parsed.thinking = { type: "enabled" }
               const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
-const oaCred = oaCred0 ? await withMaas(oaCred0, hostFetch) : null
+              const oaCred = oaCred0 ? await withMaas(oaCred0, hostFetch) : null
               if (!oaCred?.model_app_key) {
-                return Response.json({ error: { message: "OfficeAce 未登录或未开通 MaaS：请到 CodeArts 卡片重新登录", type: "provider_error" } }, { status: 403 })
+                return Response.json({ error: { message: "OfficeAce 未登录或未开通 MaaS：请到 CodeArts 卡片重新登录", type: "provider_error" } }, { status: 403, headers: { "X-Magpie-Sign-In": "kept" } })
+              }
+              // 补到的 Basic 对子写回账号记录：否则每次冷启动都要再跑一次 CLAW 往返
+              if (!officeAceCredentialOf(auth)?.model_app_key) {
+                await persistCredential(client, {
+                  ...auth,
+                  access: JSON.stringify({ ...cred, model_app_key: oaCred.model_app_key, model_app_secret: oaCred.model_app_secret, maas_base_url: oaCred.maas_base_url }),
+                }, PROVIDER)
               }
               // MaaS 端点是固定上游，不能用 magpie 传进来的虚拟 URL
               const target = `${maasBase(oaCred)}/v2/chat/completions`
-let oaRes = await maasChat(oaCred, JSON.stringify(parsed), { url: target, signal: init?.signal ?? req?.signal, fetcher: hostFetch })
-              return oaRes
+              // APIG.1009 = 模型密钥被拒（不是登录失效）：续期换发一次再重发，
+              // 指纹没变就不重发（上游 PR #1246）。续期结果走宿主合并写回。
+              const renew = async () => {
+                const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
+                if (!reused) await persistCredential(client, { ...auth, ...recordOf(next), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
+                clearUsageCache()
+                const hydrated = await withMaas({ ...next }, hostFetch, { force: true })
+                return hydrated.model_app_key ? hydrated : undefined
+              }
+              return maasChat(oaCred, JSON.stringify(parsed), {
+                url: target,
+                signal: init?.signal ?? req?.signal,
+                fetcher: hostFetch,
+                renew,
+                callerStream,
+              })
             }
 
             // 默认不注入思考：思考 token 计入输出、小 max_tokens 时会吞掉正文（并多花积分）。
@@ -381,6 +403,7 @@ let oaRes = await maasChat(oaCred, JSON.stringify(parsed), { url: target, signal
                 names: reshaped.names,
                 fetcher: hostFetch,
                 log,
+                signal: init?.signal ?? req?.signal,
               })
             }
 
@@ -394,7 +417,8 @@ let oaRes = await maasChat(oaCred, JSON.stringify(parsed), { url: target, signal
               if (expiredToken) {
                 try {
                   const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
-                  if (!reused) await persistCredential(client, recordOf(next), PROVIDER)
+                  // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）
+                  if (!reused) await persistCredential(client, { ...auth, ...recordOf(next), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
                   cred = next
                   clearUsageCache()
                   res = await send(cred)
@@ -483,7 +507,7 @@ const oa = await officeAceUsage(await withMaas(oaCred0, hostFetch), hostFetch)
         const cred = credentialOfAny(auth)
         if (!cred) return { outcome: "ineligible", message: "未登录" }
         const parts = []
-        const main = await runDailyCheckin(cred)
+        const main = await runDailyCheckin(cred, hostFetch)
         parts.push(main.message ?? "签到完成")
         const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
         if (oaCred0) {

@@ -45,11 +45,11 @@ const sameCampaign = (a, b) => String(a?.campaignId) === String(b?.campaignId)
 /**
  * 跑一遍每日签到；返回 magpie checkin 的 outcome 形状，永不抛。
  */
-export async function runDailyCheckin(cred) {
+export async function runDailyCheckin(cred, fetcher = globalThis.fetch) {
   const day = beijingDay()
   const ledger = loadLedger(day)
 
-  const listed = await dailyCampaigns(cred)
+  const listed = await dailyCampaigns(cred, fetcher)
   if (listed.error) return { outcome: "failed", message: listed.error }
   const items = listed.items
 if (!items.length) return { outcome: "inactive", message: "当前没有可领取的活动（签到已领或需要认证）" }
@@ -73,7 +73,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
 
     // 上游说已领取（含昨天确认失败、今天仍是 CLAIMED 的）→ 补确认
     if (isClaimedToday(item) && !ledger.claimed.includes(String(campaignId))) {
-      const ok = await confirmCampaign(cred, campaignId)
+      const ok = await confirmCampaign(cred, campaignId, fetcher)
       if (ok) {
         ledger.claimed.push(String(campaignId))
         parts.push(`签到补确认`)
@@ -90,7 +90,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
       continue
     }
 
-    const claimed = await claimCampaign(cred, campaignId)
+    const claimed = await claimCampaign(cred, campaignId, fetcher)
     if (!claimed.ok) {
       parts.push(`领取失败：${claimed.message}`)
       outcome = "failed"
@@ -98,7 +98,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
     }
     const benefitId = claimed.data?.benefit?.id ?? claimed.data?.benefitId ?? claimed.data?.id ?? null
     if (benefitId !== null && benefitId !== undefined) {
-      const confirmed = await confirmCampaign(cred, campaignId)
+      const confirmed = await confirmCampaign(cred, campaignId, fetcher)
       if (!confirmed) {
         ledger.unconfirmed.push(String(campaignId))
         parts.push("领取后确认失败（积分待确认）")
