@@ -175,7 +175,7 @@ const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_SUBSCRIPTION_PATH}
   }
   const sub = r.json?.data ?? r.json?.subscription ?? r.json
   const windows = []
-  const push = (name, used, amount, limit, unit = "积分") => {
+  const push = (name, used, amount, limit, unit = "积分", extra) => {
     if (!Number.isFinite(amount)) return
     windows.push({
       name,
@@ -183,6 +183,7 @@ const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_SUBSCRIPTION_PATH}
       amount,
       ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
       unit,
+      ...(extra ?? {}),
       display: `剩余 ${amount}${limit ? ` / ${limit}` : ""}`,
     })
   }
@@ -205,16 +206,21 @@ const used = Number(q?.current_value)
     if (!Number.isFinite(limit)) continue
     const date = String(q?.expired_time ?? "").slice(0, 10)
     const key = String(q?.sku_attr_code ?? "quota")
-    // 名称尽量短：magpie 卡片宽度有限，名字太长会把右侧数字挤掉
-    push(`${key}${date ? ` · ${date.slice(5)}` : ""}`,
-limit > 0 && Number.isFinite(used) ? (used / limit) * 100 : undefined, Math.max(0, limit - (Number.isFinite(used) ? used : 0)), limit, "次")
+    // 名字里只放额度键（中文名由 index.mjs 的 OA_WINDOW_LABELS 映射），
+    // 到期日走 resetsAt 字段——拼进 name 会挤掉卡片右侧的数字。
+    const untilMs = date ? Date.parse(`${date}T00:00:00+08:00`) : NaN
+    push(key,
+limit > 0 && Number.isFinite(used) ? (used / limit) * 100 : undefined, Math.max(0, limit - (Number.isFinite(used) ? used : 0)), limit, "次",
+      Number.isFinite(untilMs) ? { resetsAt: untilMs } : undefined)
   }
   for (const b of Array.isArray(sub?.bonus_skus) ? sub.bonus_skus : []) {
     const points = Number(b?.points)
     const current = Number(b?.current_value ?? 0)
     if (!Number.isFinite(points)) continue
+    const left = Math.max(0, points - current)
+    if (left <= 0) continue // 领完了就不占卡片位置
     push(`${b?.activity_name ?? "奖励"}（${b?.status === "SUBSCRIBED" ? "已订阅" : "未领"}）`,
-      0, Math.max(0, points - current), points, "积分")
+      0, left, points, "积分")
   }
   // 订阅接口同时带 MaaS 凭据（比 CLAW 更可靠），交给调用方写回
   const mi = Array.isArray(sub?.model_infos) ? sub.model_infos[0] : null

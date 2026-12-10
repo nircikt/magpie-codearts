@@ -120,12 +120,12 @@ export async function readUsage(cred, { fetcher = fetch, now = Date.now() } = {}
   return value
 }
 
-/** 1.2万 / 6.1亿 这种紧凑写法：卡片宽度有限，长数字会挤掉右侧。 */
+/** 1.66万 / 6.14亿 这种紧凑写法：卡片宽度有限，长数字会挤掉右侧。 */
 function fmt(n) {
   const v = Number(n)
   if (!Number.isFinite(v)) return String(n)
   if (Math.abs(v) >= 1e8) return `${(v / 1e8).toFixed(2).replace(/\.?0+$/, "")}亿`
-  if (Math.abs(v) >= 10_000) return `${(v / 10_000).toFixed(v >= 100_000 ? 0 : 1).replace(/\.0$/, "")}万`
+  if (Math.abs(v) >= 10_000) return `${(v / 10_000).toFixed(2).replace(/\.?0+$/, "")}万`
   return v % 1 === 0 ? String(v) : v.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")
 }
 
