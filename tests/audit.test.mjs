@@ -221,3 +221,41 @@ test("OA 模型带 codearts/ 前缀进来也要走 MaaS 分支（不能落进 Co
     assert.equal(hosts.includes("snap-access.cn-north-4.myhuaweicloud.com"), false, "OA 请求不能走 CodeArts 签名上游")
   })
 })
+
+test("OA 续期写回不能抹掉刚补到的 Basic 对子（否则冷启动又白跑 CLAW）", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = testCred()
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000, name: "别名" }
+    let saved
+    let maasCalls = 0
+    const fetcher = async (url) => {
+      const u = String(url)
+      if (u.includes("/v1/oauth2/tokens")) {
+        return Response.json({
+          access_token: "NEW", refresh_token: "rotated", expires_in: 7200,
+          credentials: { access_key_id: "AK", secret_access_key: "SK", security_token: "NEW", expiration: "2030-01-01T00:00:00Z" },
+        })
+      }
+      if (u.includes("client-permission-validate") || u.includes("client-subscription")) {
+        return Response.json({ subscription: { model_info: { model_auth_info: { model_app_key: "K1", model_app_secret: "S1" }, model_api_url_base: "gw.example" } }, model_info: { model_auth_info: { model_app_key: "K1", model_app_secret: "S1" }, model_api_url_base: "gw.example" } })
+      }
+      maasCalls++
+      if (maasCalls === 1) return Response.json({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }, { status: 401 })
+      return Response.json({ choices: [{ message: { role: "assistant", content: "好" }, finish_reason: "stop" }] })
+    }
+    const plugin = await CodeArtsPlugin(
+      { client: { app: { log: async () => {} }, auth: { list: async () => [record], set: async ({ body }) => { saved = body } } }, magpie: null },
+      { fetch: fetcher },
+    )
+    const loader = await plugin.auth.loader(async () => saved ?? record)
+    const res = await loader.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "officeace-glm-5.3-flash", messages: [{ role: "user", content: "hi" }], stream: false }),
+    })
+    assert.equal(res.status, 403, "同一对子指纹未变 → 不重发，转 403")
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "插件层必须带 kept，宿主才不会登出账号")
+    assert.ok(saved, "续期必须写回")
+    assert.equal(JSON.parse(saved.access).model_app_key, "K1", "续期写回不能抹掉 Basic 对子")
+    assert.equal(saved.name, "别名")
+  })
+})

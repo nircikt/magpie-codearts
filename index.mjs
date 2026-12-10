@@ -362,9 +362,24 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               // 指纹没变就不重发（上游 PR #1246）。续期结果走宿主合并写回。
               const renew = async () => {
                 const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
-                if (!reused) await persistCredential(client, { ...auth, ...recordOf(next), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
-                clearUsageCache()
                 const hydrated = await withMaas({ ...next }, hostFetch, { force: true })
+                if (!reused) {
+                  // 续期写回要带上刚补到的 Basic 对子：否则会把上一步写进记录的对子抹掉，
+                  // 下次冷启动又得白跑一次 CLAW。合并基准取宿主最新记录，不用请求开头的旧快照。
+                  const latest = (await getAuth()) ?? auth
+                  await persistCredential(client, {
+                    ...latest,
+                    ...recordOf(next),
+                    ...(latest.name ? { name: latest.name } : {}),
+                    access: JSON.stringify({
+                      ...next,
+                      ...(hydrated.model_app_key
+                        ? { model_app_key: hydrated.model_app_key, model_app_secret: hydrated.model_app_secret, maas_base_url: hydrated.maas_base_url }
+                        : {}),
+                    }),
+                  }, PROVIDER)
+                }
+                clearUsageCache()
                 return hydrated.model_app_key ? hydrated : undefined
               }
               return maasChat(oaCred, JSON.stringify(parsed), {
