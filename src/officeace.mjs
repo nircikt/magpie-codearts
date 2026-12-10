@@ -18,7 +18,6 @@ export const OA_CLAW_BASE = "https://agentarts.cn-southwest-2.myhuaweicloud.com"
 export const OA_PERMISSION_PATH = "/v1/claw/client-permission-validate"
 export const OA_SUBSCRIPTION_BASE = "https://officeace.cn-southwest-2.huaweicloud-agentarts.com"
 export const OA_SUBSCRIPTION_PATH = "/v1/subscription"
-export const OA_TOKEN_RATES_PATH = "/v1/subscription/token-rates"
 export const OA_BONUS_CLAIM_PATH = "/v1/subscription/bonus/claim"
 export const OA_MAAS_MARKET_BASE = "https://api.modelarts-maas.com"
 
@@ -210,10 +209,12 @@ function writeMaasDisk(key, info) {
 export async function withMaas(cred, fetcher = globalThis.fetch, { force = false } = {}) {
   if (cred.model_app_key && !force) return cred
   const identity = cred.session_id || cred.access_key_id
+  // 落盘键也用稳定键：ak 每次续期轮换���按 ak 键会让续期后缓存全 miss、白跑 CLAW
+  const diskKey = String(identity)
   if (!force) {
     const hit = maasCache.get(identity)
     if (hit && Date.now() - hit.at < 6 * 3600_000) return { ...cred, ...hit.info }
-    const disk = readMaasDisk(String(cred.access_key_id ?? ""))
+    const disk = readMaasDisk(diskKey)
     if (disk) {
       maasCache.set(identity, { at: Date.now(), info: disk })
       return { ...cred, ...disk }
@@ -223,7 +224,7 @@ export async function withMaas(cred, fetcher = globalThis.fetch, { force = false
   if (!info?.model_app_key) info = await subscribeMaas(cred, fetcher).catch(() => null)
   if (!info?.model_app_key) return cred
   maasCache.set(identity, { at: Date.now(), info })
-  writeMaasDisk(String(cred.access_key_id ?? ""), info)
+  writeMaasDisk(diskKey, info)
   return { ...cred, ...info }
 }
 
@@ -394,12 +395,14 @@ export async function maasChat(cred, bodyText, { url, signal, fetcher = globalTh
     bodyText = JSON.stringify(parsed)
   }
   const target = url || `${maasBase(cred)}${OA_CHAT_PATH}`
-  const call = (c) =>
-    fetcher(target, {
+  // 注意：必须用参数 c 的 Basic 对子与基址 —— 续期换发后重发若仍带旧对子，
+  // 注定同一个 APIG.1009 拒绝（原来闭包写死 cred，renew 重试等于白重试）。
+  const call = (c, u = target) =>
+    fetcher(u, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: basicAuth(cred),
+        authorization: basicAuth(c),
         // 网关按 UA 判第三方客户端；node/undici 默认 UA 会吃 403 TM.00000001
         "user-agent": OA_UA,
       },
@@ -416,7 +419,7 @@ export async function maasChat(cred, bodyText, { url, signal, fetcher = globalTh
       const before = basicFingerprint(cred)
       const renewed = await renew().catch(() => undefined)
       if (renewed?.model_app_key && basicFingerprint(renewed) !== before) {
-        const retry = await call(renewed)
+        const retry = await call(renewed, `${maasBase(renewed)}${OA_CHAT_PATH}`)
         if (retry.ok) return finishMaas(retry, callerStream, parsed?.model)
         res = retry
       }
@@ -435,7 +438,13 @@ async function finishMaas(res, callerStream, model) {
   if (ct.includes("event-stream")) {
     if (callerStream) return res
     const { parseSse, foldAnswer } = await import("./chat.mjs")
-    return Response.json(foldAnswer(parseSse(await res.text()), model))
+    const folded = foldAnswer(parseSse(await res.text()), model)
+    const m = folded.choices?.[0]?.message
+    // 200 但零正文零工具：不能当正常空回答透传（宿主只会显示 empty reply）
+    if (!m?.content && !m?.tool_calls?.length) {
+      return maasErrorResponse(res, "OfficeAce 200 但空回复（无正文、无工具调用）")
+    }
+    return Response.json(folded)
   }
   const text = await res.text()
   let json = null

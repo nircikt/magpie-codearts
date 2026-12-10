@@ -471,3 +471,54 @@ test("非流式也注入 include_usage（折叠依赖末帧 usage）", async () 
   await sendChat({ cred, body: { model: "GLM-5.2", messages: [{ role: "user", content: "hi" }] }, callerStream: false, fetcher })
   assert.equal(sent.stream_options.include_usage, true)
 })
+// ═══ 第四轮自检（0.3.9）回归 ═══════════════════════════════════════
+
+test("maasChat 续期重发必须带新 Basic 对子（原来闭包写死旧对子=白重试）", async () => {
+  const { maasChat, basicAuth } = await import("../src/officeace.mjs")
+  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "T", model_app_key: "OLDK", model_app_secret: "OLDS", maas_base_url: "gw.example" }
+  const renewed = { ...cred, model_app_key: "NEWK", model_app_secret: "NEWS" }
+  const auths = []
+  const fetcher = async (url, init) => {
+    auths.push(init.headers.authorization)
+    if (auths.length === 1) return Response.json({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }, { status: 401 })
+    return new Response(contentSse("好"), { headers: { "content-type": "text/event-stream" } })
+  }
+  const res = await maasChat(cred, JSON.stringify({ model: "glm-5.3", messages: [] }), { fetcher, renew: async () => renewed, callerStream: true })
+  assert.equal(res.status, 200)
+  assert.equal(auths.length, 2)
+  assert.equal(auths[1], basicAuth(renewed), "重发必须用续期换发的新对子")
+})
+
+test("OA 非流式 200 但空 SSE：归 502 provider_error，不透传空回答", async () => {
+  const { maasChat } = await import("../src/officeace.mjs")
+  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "T", model_app_key: "K", model_app_secret: "S", maas_base_url: "gw.example" }
+  const fetcher = async () => new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+  const res = await maasChat(cred, JSON.stringify({ model: "glm-5.3", messages: [] }), { fetcher, callerStream: false })
+  assert.equal(res.status, 502)
+  const j = await res.json()
+  assert.ok(/空回复/.test(j.error.message))
+})
+
+test("withMaas 落盘键按稳定 session：ak 轮换后仍命中缓存，不白跑 CLAW", async (t) => {
+  await withTempCache(t, async () => {
+    const { withMaas } = await import("../src/officeace.mjs")
+    const { writeFileSync, mkdirSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    mkdirSync(process.env.MAGPIE_CACHE_DIR, { recursive: true })
+    writeFileSync(join(process.env.MAGPIE_CACHE_DIR, "codearts-maas.json"), JSON.stringify({ "SESS-9": { at: Date.now(), info: { model_app_key: "K", model_app_secret: "S", maas_base_url: "gw.example" } } }))
+    const cred = { access_key_id: "AK-NEW", secret_access_key: "SK", security_token: "T", session_id: "SESS-9" }
+    let calls = 0
+    const fetcher = async () => { calls++; return Response.json({}) }
+    const out = await withMaas(cred, fetcher)
+    assert.equal(out.model_app_key, "K")
+    assert.equal(calls, 0, "ak 轮换也命中稳定键缓存")
+  })
+})
+test("max_completion_tokens 归一到 max_tokens（网关不认新参数会 400）", async () => {
+  const { reshapeChatBody } = await import("../src/chat.mjs")
+  const { body } = reshapeChatBody({ model: "glm-5.3-flash", messages: [], max_completion_tokens: 999999 })
+  assert.equal(body.max_tokens, 65536)
+  assert.equal(body.max_completion_tokens, undefined)
+  const both = reshapeChatBody({ model: "glm-5.3-flash", messages: [], max_tokens: 100, max_completion_tokens: 200 }).body
+  assert.equal(both.max_tokens, 100, "调用方显式 max_tokens 优先")
+})

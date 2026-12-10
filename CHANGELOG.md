@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.3.9 — 2026-12-11
+
+**第四轮自检：OA 续期重发带新对子 + 空回复归一 + 稳定缓存键 + max_completion_tokens 归一**
+
+- **OA 续期重发原来白重试**（P1）：`maasChat` 的 `call(c)` 闭包写死 `basicAuth(cred)`，
+  续期换发后重发仍带旧 Basic 对子 → 注定同一个 APIG.1009。现用参数 `c` 的对子与基址。
+- **OA 非流式 200 但空 SSE** 原来透传空 chat.completion（宿主只显示 empty reply）；
+  现归 502 provider_error「空回复」。
+- **MaaS 落盘缓存键改稳定 session_id**：ak 每次续期轮换，按 ak 键续期后全 miss 白跑 CLAW。
+- **`max_completion_tokens` 归一到 `max_tokens`**：网关不认 OpenAI 新参数会 400 unknown param。
+- 移除源码里遗留的占位导出 `OA_TOKEN_RATES_PATH`（无引用）。
+- 测试 66 → 70 例全绿（新对子重发 / 空 SSE 502 / 稳定键缓存 / max_tokens 归一 四例）。
 ## 0.3.8 — 2026-12-11
 
 **第三轮自检：救援指针键修正 + session_id 不再被剥掉 + 非流式 usage + 救援写回**

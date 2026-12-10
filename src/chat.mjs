@@ -69,6 +69,12 @@ export function reshapeChatBody(parsed, { thinking = true } = {}) {
   for (const k of ["max_tokens", "max_completion_tokens"]) {
     if (typeof body[k] === "number" && body[k] > MAX_OUTPUT_TOKENS) body[k] = MAX_OUTPUT_TOKENS
   }
+  // 网关只认 max_tokens：OpenAI 新参数 max_completion_tokens 直接透传会 400 unknown param，
+  // 归一到 max_tokens（调��方没写 max_tokens 时），否则删掉
+  if (typeof body.max_completion_tokens === "number") {
+    if (typeof body.max_tokens !== "number") body.max_tokens = body.max_completion_tokens
+    delete body.max_completion_tokens
+  }
 
   // 大陆站对任何非空 `stop` 一律 400 InferHub.001001005.400 —— 直接删，
   // 让「能跑」优先于「能停」（上游同样处理）。
