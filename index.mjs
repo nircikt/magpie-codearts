@@ -107,6 +107,20 @@ function expiresMsOf(cred) {
   return Number.isFinite(ms) ? ms : 0
 }
 
+/** STS 续期会换 access JSON；OfficeAce 的 Basic 对子挂在旧 access 上，必须带过去，
+ *  否则每次续期都把 OA 凭据抹掉（冷启动又白跑 CLAW，甚至 OA 直接不可用）。 */
+function carryMaasFields(oldAuth, next) {
+  try {
+    const old = typeof oldAuth?.access === "string" ? JSON.parse(oldAuth.access) : oldAuth?.access
+    if (old?.model_app_key) {
+      return { ...next, model_app_key: old.model_app_key, model_app_secret: old.model_app_secret, maas_base_url: old.maas_base_url }
+    }
+  } catch {
+    // 旧 access 不是 JSON 就不带
+  }
+  return next
+}
+
 /** 凭据 → magpie 账号记录。 */
 function recordOf(cred) {
   const identity = accountIdentityOf(cred)
@@ -219,6 +233,62 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
     }
   }
 
+  // 模型目录缓存：TTL 10min / 失败 30s + inflight 去重 + 落盘（冷启动不白跑）。
+  // 原来每次 provider.models() 都串行打 builtin + MaaS 两个往返，卡片刷新即双倍延迟。
+  const CATALOG_OK_TTL_MS = 10 * 60_000
+  const CATALOG_FAIL_TTL_MS = 30_000
+  const catalogFile = () => cacheFileOf("codearts-catalog.json")
+  const catalogInflight = new Map()
+  const readCatalog = (cred, auth) => {
+    const key = String(cred?.access_key_id ?? "")
+    const all = readJsonCache(catalogFile())
+    const hit = all[key]
+    if (hit && hit.models && Date.now() < Number(hit.until ?? 0)) return Promise.resolve(hit.models)
+    if (catalogInflight.has(key)) return catalogInflight.get(key)
+    const task = (async () => {
+      try {
+        const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
+        const [live, oa] = await Promise.all([
+          readBuiltinModels(cred, hostFetch).catch(() => null),
+          oaCred0
+            ? withMaas(oaCred0, hostFetch).then((c) => maasModels(c, hostFetch)).catch(() => null)
+            : Promise.resolve(null),
+        ])
+        let merged
+        let okTtl = CATALOG_FAIL_TTL_MS
+        if (live?.length) {
+          okTtl = CATALOG_OK_TTL_MS
+          merged = oaModelsInto({})
+          for (const m of live) {
+            const known = CATALOG.find((c) => c.id === m.id)
+            merged[m.id] = toModelEntry({
+              id: m.id,
+              name: known?.name ?? m.name ?? m.id,
+              context: known?.context ?? 131_072,
+              output: known?.output ?? 65_536,
+              free: known?.free,
+            })
+          }
+        } else {
+          merged = oaModelsInto(staticModels())
+        }
+        if (oa) {
+          for (const [id, m] of Object.entries(oa)) {
+            const k = `officeace-${id}`
+            merged[k] = toModelEntry({ id: k, name: `OfficeAce · ${m.name}`, context: m.context, output: m.output })
+          }
+        }
+        all[key] = { until: Date.now() + okTtl, models: merged }
+        writeJsonCache(catalogFile(), all)
+        return merged
+      } finally {
+        catalogInflight.delete(key)
+      }
+    })()
+    catalogInflight.set(key, task)
+    return task
+  }
+
   return {
     // ═══ ① provider 表 ═══════════════════════════════════════
     config(config) {
@@ -259,7 +329,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
         clearUsageCache()
         const identity = accountIdentityOf(next)
         return {
-          access: JSON.stringify(next),
+          access: JSON.stringify(carryMaasFields(auth, next)),
           refresh: String(next.refresh_token ?? ""),
           expires: expiresMsOf(next) || Date.now() + 3600_000,
           ...(identity.id ? { accountId: identity.id, uid: identity.id } : {}),
@@ -372,7 +442,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                     ...recordOf(next),
                     ...(latest.name ? { name: latest.name } : {}),
                     access: JSON.stringify({
-                      ...next,
+                      ...carryMaasFields(latest, next),
                       ...(hydrated.model_app_key
                         ? { model_app_key: hydrated.model_app_key, model_app_secret: hydrated.model_app_secret, maas_base_url: hydrated.maas_base_url }
                         : {}),
@@ -433,7 +503,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                 try {
                   const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
                   // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）
-                  if (!reused) await persistCredential(client, { ...auth, ...recordOf(next), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
+                  if (!reused) await persistCredential(client, { ...auth, ...recordOf(carryMaasFields(auth, next)), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
                   cred = next
                   clearUsageCache()
                   res = await send(cred)
@@ -458,7 +528,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                       ...(diag ? { diagnostics: diag } : {}),
                     },
                   },
-                  { status: e?.status === 429 ? 429 : (e?.status ?? 502), headers: { "X-Magpie-Sign-In": "kept" } },
+                  { status: e?.status === 429 ? 429 : (e?.status ?? 502), headers: { "X-Magpie-Sign-In": "kept", ...(e?.retryAfter ? { "Retry-After": String(e.retryAfter) } : {}) } },
                 )
               }
             }
@@ -477,33 +547,29 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
         const cred = credentialOfAny(auth)
         if (!cred) return { error: "未登录", signIn: "expired" }
         try {
-const value = await readUsage(cred, { fetcher: hostFetch })
-const bf = await benefitBalance(cred, hostFetch).catch(() => undefined)
+          // 三路并行：统计/免费余额/OA 积分互不依赖，串行等于把三次往返 latency 相加
+          const oaCred0 = officeAceCredentialOf(auth)
+          const [value, bf, oa] = await Promise.all([
+            readUsage(cred, { fetcher: hostFetch }),
+            benefitBalance(cred, hostFetch).catch(() => undefined),
+            oaCred0
+              ? withMaas(oaCred0, hostFetch).then((c) => officeAceUsage(c, hostFetch)).catch(() => null)
+              : Promise.resolve(null),
+          ])
           if (bf && value && !value.error) {
             value.note = [value.note, `免费额度 ${bf.balance}`].filter(Boolean).join(" · ")
           }
-          // 每个账号都读自己的 OfficeAce 积分（该账号的 STS 凭据 + V11 签名）
-          const oaCred0 = officeAceCredentialOf(auth)
-          if (oaCred0) {
-            try {
-const oa = await officeAceUsage(await withMaas(oaCred0, hostFetch), hostFetch)
-              if (oa && !oa.error && Array.isArray(oa.windows)) {
-                value.windows = [
-                  ...(Array.isArray(value.windows) ? value.windows : []),
-                  // aside:true 是必须的 —— OfficeAce 的「生图 2 张」这类窗口如果参与路由，
-                  // 会把 CodeArts 模型的选号权重搅乱（额度单位根本不同）。
-                  ...oa.windows.map((w) => ({
-                    ...w,
-                    aside: true,
-                    name: `OfficeAce 积分余额 · ${oaWindowLabel(w.name)}`,
-                    display: `${w.display ?? ""}${w.resetsAt ? ` · ${mdOf(w.resetsAt)} 到期` : ""}`,
-                  })),
-                ]
-                // OfficeAce 的余额单独用窗口显示，note 里只留 CodeArts 的信息，避免混淆
-              }
-            } catch {
-              // OfficeAce 读数失败不影响 CodeArts 主卡
-            }
+          if (oa && !oa.error && Array.isArray(oa.windows)) {
+            value.windows = [
+              ...(Array.isArray(value.windows) ? value.windows : []),
+              // aside:true 必须：OA 的「生图 2 张」参与路由会搅乱 CodeArts 选号权重
+              ...oa.windows.map((w) => ({
+                ...w,
+                aside: true,
+                name: `OfficeAce 积分余额 · ${oaWindowLabel(w.name)}`,
+                display: `${w.display ?? ""}${w.resetsAt ? ` · ${mdOf(w.resetsAt)} 到期` : ""}`,
+              })),
+            ]
           }
           return value
         } catch (e) {
@@ -544,41 +610,9 @@ const r = await officeAceBonusClaim(await withMaas(oaCred0, hostFetch), hostFetc
         const base = oaModelsInto(staticModels())
         const cred = credentialOfAny(auth)
         if (!cred) return base
-        try {
-const live = await readBuiltinModels(cred, hostFetch)
-          // builtin 目录为空 = 账号一个模型都没开通，静态表里的只是厂商可能提供的，
-          // 不代表本账号能调；仍然列出（用户可能刚开通），但把已知无权的剔掉
-          if (!live?.length) return filterUnavailable(cred, base)
-          const out = oaModelsInto({})
-          for (const m of live) {
-            const known = CATALOG.find((c) => c.id === m.id)
-            out[m.id] = toModelEntry({
-              id: m.id,
-              name: known?.name ?? m.name ?? m.id,
-              context: known?.context ?? 131_072,
-              output: known?.output ?? 65_536,
-              free: known?.free,
-            })
-          }
-          // 合并 OfficeAce 的 live 目录（有 MaaS 凭据时）
-          const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
-          if (oaCred0) {
-            try {
-const oa = await maasModels(await withMaas(oaCred0, hostFetch), hostFetch)
-              if (oa) {
-                for (const [id, m] of Object.entries(oa)) {
-                  const key = `officeace-${id}`
-                  out[key] = toModelEntry({ id: key, name: `OfficeAce · ${m.name}`, context: m.context, output: m.output })
-                }
-              }
-            } catch {
-              // 不影响主目录
-            }
-          }
-          return filterUnavailable(cred, out)
-        } catch {
-          return filterUnavailable(cred, base)
-        }
+        const merged = await readCatalog(cred, auth).catch(() => null)
+        if (!merged) return filterUnavailable(cred, base)
+        return filterUnavailable(cred, merged)
       },
     },
   }

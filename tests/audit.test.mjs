@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 
-const { parseSse, foldAnswer, guardUpstreamStream, sendChat } = await import("../src/chat.mjs")
+const { parseSse, foldAnswer, guardUpstreamStream, sendChat, shortenToolNames, restoreToolNamesInStream } = await import("../src/chat.mjs")
 const { maasChat, basicFingerprint } = await import("../src/officeace.mjs")
 const { runDailyCheckin } = await import("../src/checkin.mjs")
 const { CodeArtsPlugin } = await import("../index.mjs")
@@ -258,4 +258,96 @@ test("OA 续期写回不能抹掉刚补到的 Basic 对子（否则冷启动又�
     assert.equal(JSON.parse(saved.access).model_app_key, "K1", "续期写回不能抹掉 Basic 对子")
     assert.equal(saved.name, "别名")
   })
+})
+// ═══ 第二轮自检（skill 对照）新增回归 ═══════════════════════════
+
+test("auth.refresh 合并写回必须带上 OA Basic 对子（STS 续期不能抹掉 OA 凭据）", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = { ...testCred(), model_app_key: "K1", model_app_secret: "S1", maas_base_url: "gw.example" }
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000 }
+    const fetcher = async () => Response.json({
+      access_token: "NEW", refresh_token: "rotated", expires_in: 7200,
+      credentials: { access_key_id: "AK", secret_access_key: "SK", security_token: "NEW", expiration: "2030-01-01T00:00:00Z" },
+    })
+    const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, { fetch: fetcher })
+    const out = await plugin.auth.refresh(record)
+    assert.equal(out.type, undefined, "refresh 返回值绝不能带 type:success")
+    assert.equal(JSON.parse(out.access).model_app_key, "K1", "OA 对子必须随续期保留")
+    assert.equal(JSON.parse(out.access).security_token, "NEW")
+  })
+})
+
+test("429 必带 Retry-After；余额耗尽归 402 + 文案带「余额不足」（防网关指数重试）", async () => {
+  const { upstreamErrorOf, isBrokeError } = await import("../src/chat.mjs")
+  const r = upstreamErrorOf(429, '{"error_code":"TM.00001041"}', { retryAfter: "7" })
+  assert.equal(r.status, 429)
+  assert.equal(r.retryAfter, 7)
+  assert.equal(r.signIn, "kept")
+  const b = upstreamErrorOf(403, '{"error_msg":"账户余额不足"}')
+  assert.equal(b.status, 402)
+  assert.ok(/余额不足/.test(b.message))
+  assert.equal(b.signIn, "kept")
+  assert.ok(isBrokeError("insufficient balance"))
+})
+
+test("流式请求注入 stream_options.include_usage（否则宿主拿不到 usage）", async () => {
+  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "T" }
+  let sent
+  const fetcher = async (url, init) => {
+    sent = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body))
+    return new Response(contentSse("好"), { headers: { "content-type": "text/event-stream" } })
+  }
+  await sendChat({ cred, body: { model: "GLM-5.2", messages: [{ role: "user", content: "hi" }], stream: true }, callerStream: true, fetcher })
+  assert.equal(sent.stream_options.include_usage, true)
+})
+
+test("空闲看门狗只认真实数据帧：keepalive 注释不续期", async () => {
+  const first = sseFrame({ choices: [{ delta: { content: "x" } }] })
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(first))
+      // 之后只发心跳注释，不发数据�� → 看门狗必须触发
+      const iv = setInterval(() => { try { c.enqueue(new TextEncoder().encode(": keepalive\n\n")) } catch { clearInterval(iv) } }, 50)
+      setTimeout(() => clearInterval(iv), 3000)
+    },
+  })
+  const res = new Response(stream, { headers: { "content-type": "text/event-stream" } })
+  const { response } = await guardUpstreamStream(res, { model: "GLM-5.2" })
+  const reader = response.body.getReader()
+  let rejected = null
+  const deadline = Date.now() + 2000
+  while (Date.now() < deadline) {
+    try {
+      const { done } = await reader.read()
+      if (done) break
+    } catch (e) { rejected = e; break }
+  }
+  assert.ok(rejected && /无数据帧|idle/i.test(rejected.message), "keepalive 不续期，看门狗必须触发")
+})
+
+test("模型目录 TTL 缓存：连续两次 models() 只打一次上游", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = testCred()
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000 }
+    let builtin = 0
+    const fetcher = async (url) => {
+      if (String(url).includes("model/builtin")) { builtin++; return Response.json({ data: [{ id: "glm-5.3-flash", name: "GLM 5.3 Flash" }] }) }
+      return Response.json({})
+    }
+    const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, { fetch: fetcher })
+    const a = await plugin.provider.models({}, { auth: record })
+    const b = await plugin.provider.models({}, { auth: record })
+    assert.ok(a["glm-5.3-flash"] && b["glm-5.3-flash"])
+    assert.equal(builtin, 1, "第二次必须命中缓存")
+  })
+})
+
+test("restoreToolNamesInStream 兼容 CRLF 分帧", async () => {
+  const long = "y".repeat(80)
+  const body = { model: "glm-5.3-flash", messages: [], tools: [{ type: "function", function: { name: long, parameters: {} } }] }
+  const map = shortenToolNames(body)
+  const short = body.tools[0].function.name
+  const sse = (`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: short } }] } }] })}\n\ndata: [DONE]\n\n`).replace(/\n\n/g, "\r\n\r\n")
+  const out = await restoreToolNamesInStream(new Response(sse), map).text()
+  assert.ok(out.includes(long), "CRLF 流也要回填原名")
 })

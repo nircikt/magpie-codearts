@@ -159,12 +159,12 @@ export function restoreToolNamesInStream(response, map) {
     new TransformStream({
       transform(chunk, controller) {
         buf += dec.decode(chunk, { stream: true })
-        const parts = buf.split(/\n\n+/)
+        const parts = buf.split(/\r?\n\r?\n+/)
         buf = parts.pop() ?? ""
         if (!parts.length) return
         const out = []
         for (const block of parts) {
-          const lines = block.split("\n").map((line) => {
+          const lines = block.split(/\r?\n/).map((line) => {
             if (!line.startsWith("data:")) return line
             const data = line.slice(5).trim()
             if (!data || data === "[DONE]") return line
@@ -462,11 +462,18 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
       for (const c of buffered) controller.enqueue(c)
       ;(async () => {
         try {
+          // 空闲看门狗只认「真实数据帧」续期：keepalive/心跳注释不算，
+          // 否则上游挂死但一直发 ping 时永远等不到超时（skill C4）。
+          let lastDataAt = Date.now()
           for (;;) {
-            // 空闲看门狗：每收到一段字节重新计时；IDLE_STREAM_MS 无字节 = 上游挂死
             let idleTimer
             const idle = new Promise((_, reject) => {
-              idleTimer = setTimeout(() => reject(Object.assign(new Error("stream idle"), { idle: true })), IDLE_STREAM_MS)
+              const left = IDLE_STREAM_MS - (Date.now() - lastDataAt)
+              if (left <= 0) {
+                reject(Object.assign(new Error("stream idle"), { idle: true }))
+                return
+              }
+              idleTimer = setTimeout(() => reject(Object.assign(new Error("stream idle"), { idle: true })), left)
               idleTimer.unref?.()
             })
             let chunk
@@ -479,9 +486,9 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
                 } catch {
                   // 已断就算了
                 }
-                if (log) log("warn", `CodeArts ${model} 流空闲 ${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据，已中断上游`)
+                if (log) log("warn", `CodeArts ${model} 流空闲 ${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据帧，已中断上游`)
                 controller.error(
-                  Object.assign(new Error(`CodeArts ${model} 流中断：${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据（上游挂死）`), {
+                  Object.assign(new Error(`CodeArts ${model} 流中断：${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据帧（上游挂死）`), {
                     status: 502,
                     diag: { ...stats, kind: "stream_idle", elapsedMs: Date.now() - t0 },
                   }),
@@ -495,10 +502,20 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
             const { done, value } = chunk
             if (done) break
             controller.enqueue(value)
-            state.buf += dec.decode(value, { stream: true })
+            const decoded = dec.decode(value, { stream: true })
+            state.buf += decoded
             drainBlocks(state, (json) => {
-              applyFrame(stats, json)
+              if (applyFrame(stats, json)) lastDataAt = Date.now()
             })
+            // 提前收到 [DONE]：主动 cancel 归还连接，别陪上游把空连接挂到它自己关闭
+            if (/data:\s*\[DONE\]/.test(decoded)) {
+              try {
+                await reader.cancel()
+              } catch {
+                // 忽略
+              }
+              break
+            }
           }
           if (log) {
             if (stats.contentBytes === 0 && stats.toolCalls === 0) {
@@ -542,6 +559,7 @@ export function paramToDrop(text, body = {}) {
   if (/\bthinking\b/i.test(t) && "thinking" in body) return ["thinking"]
   if (/tool_stream/i.test(t) && "tool_stream" in body) return ["tool_stream"]
   if (/reasoning_effort/i.test(t) && "reasoning_effort" in body) return ["reasoning_effort"]
+  if (/stream_options|include_usage/i.test(t) && "stream_options" in body) return ["stream_options"]
   return null
 }
 
@@ -556,6 +574,12 @@ export function isContentFilter(text) {
   return /InferHub\.ModelArts\.81011|content[_\s-]?filter|内容审核|违规内容/i.test(String(text ?? ""))
 }
 
+/** 余额/积分耗尽：网关按错误体文案分类，必须带「余额不足/耗尽」这类词，
+ *  否则会被当普通 429 指数重试放大成 30–50s 挂死（skill A3）。 */
+export function isBrokeError(text) {
+  return /余额不足|积分不足|积分已耗尽|额度不足|insufficient (balance|credit|quota)|quota (exhausted|exceeded)|arrears|欠费/i.test(String(text ?? ""))
+}
+
 /**
  * 上游 HTTP 错误 → 带 magpie 语义的错误。
  *
@@ -563,8 +587,9 @@ export function isContentFilter(text) {
  * - `403 TM.00000001` 是 WAF「网络繁忙」，不是登录过期 → 503 + kept，让宿主换账号；
  * - 内容审核拒绝 → 400，先于 401/403 判；
  * - `APIG.0602` 等临时凭据过期是 **400** 不是 401，也要续期。
+ * 429 必带 Retry-After（秒）；余额耗尽 → 402 + kept + 文案带「余额不足」。
  */
-export function upstreamErrorOf(status, text) {
+export function upstreamErrorOf(status, text, { retryAfter } = {}) {
   const raw = String(text ?? "")
   const hint = ERROR_HINTS[status] ?? `CodeArts 上游错误 HTTP ${status}`
   const detail = raw ? `：${raw.slice(0, 300)}` : ""
@@ -575,6 +600,13 @@ export function upstreamErrorOf(status, text) {
       diag: { kind: "content_filter", vendorCode: "InferHub.ModelArts.81011" },
     })
   }
+  if (isBrokeError(raw)) {
+    return Object.assign(new Error(`CodeArts 余额不足（积分已耗尽），请充值或换账号${detail}`), {
+      status: 402,
+      signIn: "kept",
+      diag: { kind: "insufficient_balance" },
+    })
+  }
   if (status === 403 && /TM\.00000001|网络繁忙/i.test(raw)) {
     return Object.assign(new Error(`CodeArts 网关暂时繁忙（WAF 拒绝，非登录问题）${detail}`), {
       status: 503,
@@ -583,6 +615,12 @@ export function upstreamErrorOf(status, text) {
     })
   }
   const error = Object.assign(new Error(`${hint}${detail}`), { status })
+  if (status === 429) {
+    const sec = Number(retryAfter)
+    error.retryAfter = Number.isFinite(sec) && sec > 0 ? Math.ceil(sec) : 5
+    error.message = `${hint}（Retry-After ${error.retryAfter}s）${detail}`
+    error.signIn = "kept"
+  }
   // STS 临时凭据过期是 HTTP 400 APIG.0602（不是 401），也要触发续期
   if (status === 401 || /APIG\.0602|security token has expired/i.test(raw)) {
     error.signIn = "expired"
@@ -669,12 +707,16 @@ export async function sendChat({
       await sleep(Math.min(15_000, retryBaseMs * 2 ** attempt))
     }
     if (res.ok) return { res }
-    return { res, text: await res.text().catch(() => "") }
+    return { res, text: await res.text().catch(() => ""), retryAfter: res.headers.get("retry-after") }
   }
 
-  // 模型不接受某个参数时（thinking / tool_stream / reasoning_effort）上游回 400，
+  // 模型不接受某个参数时（thinking / tool_stream / reasoning_effort / stream_options）上游回 400，
   // 去掉那个参数重发一次 —— 总比让整条请求失败好（上游同样兜底）。
   let chatBody = body
+  // 流式调用方要 usage：OpenAI 协议默认不发，必须显式 include_usage（宿主计费/显示依赖它）
+  if (callerStream && chatBody.stream_options === undefined) {
+    chatBody = { ...chatBody, stream_options: { include_usage: true } }
+  }
   let outcome
   for (let pass = 0; ; pass++) {
     outcome = await dispatch(chatBody)
@@ -686,7 +728,7 @@ export async function sendChat({
     for (const k of drop) delete next[k]
     chatBody = next
   }
-  if (!outcome.res.ok) throw upstreamErrorOf(outcome.res.status, outcome.text)
+  if (!outcome.res.ok) throw upstreamErrorOf(outcome.res.status, outcome.text, { retryAfter: outcome.retryAfter })
   const res = outcome.res
 
   // 200 也可能藏着厂商错误帧或干脆不出帧 —— 先过看门狗再决定

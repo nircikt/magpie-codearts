@@ -2,6 +2,8 @@
 import { readStats, readCreditBatches } from "./api.mjs"
 
 const CACHE_MS = 60_000
+// 失败只缓存 5s：宿主下一轮读卡就该重试，别把一次抖动锁一分钟（skill §4）
+const FAIL_CACHE_MS = 5_000
 let cache = { at: 0, key: "", value: null }
 
 const numOr = (v) => (Number.isFinite(Number(v)) ? Number(v) : undefined)
@@ -33,7 +35,8 @@ const CREDIT_WINDOWS = [
  */
 export async function readUsage(cred, { fetcher = fetch, now = Date.now() } = {}) {
   const key = cred?.access_key_id ?? ""
-  if (cache.value && cache.key === key && now - cache.at < CACHE_MS) return cache.value
+  const ttl = cache.value?.error ? FAIL_CACHE_MS : CACHE_MS
+  if (cache.value && cache.key === key && now - cache.at < ttl) return cache.value
 
   const stats = await readStats(cred, fetcher)
   if (!stats) {

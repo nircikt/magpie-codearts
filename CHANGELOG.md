@@ -1,5 +1,20 @@
 # 更新记录
 
+## 0.3.6 — 2026-12-10
+
+**第二轮 skill 对照自检：续期保 OA 凭据 + 429/余额语义 + 看门狗只认真帧 + 目录/额度提速**
+
+- **STS 续期不再抹掉 OfficeAce 凭据**：`auth.refresh` 与被动续期写回都把旧 access 上的
+  `model_app_key/secret/maas_base_url` 带进新 access（原来每次续期 OA 就掉凭据）。
+- **429 必带 Retry-After**（上游头或默认 5s），错误体文案带秒数；**余额/积分耗尽归 402 + kept**
+  且文案带「余额不足」，防网关按普通 429 指数重试放大成挂死。
+- **空闲看门狗只认真实数据帧续期**：keepalive/心跳注释不再续期（上游挂死但发 ping 时也能中断）；
+  提前收到 `data: [DONE]` 主动 cancel 归还连接。
+- **流式注入 `stream_options.include_usage`**（上游不接受时自动去掉重发），宿主计费/显示拿得到 usage。
+- **模型目录 TTL 缓存**：10min 成功 / 30s 失败 + inflight 去重 + 落盘；builtin 与 MaaS 目录并行读。
+- **额度三路并行**：统计 / 免费余额 / OA 积分互不依赖，不再串行相加 latency；失败缓存 5s（原 60s）。
+- **restoreToolNamesInStream 兼容 CRLF** 分帧。
+- 新增 `scripts/check.mjs`（54 项 manifest/契约/源码卫生断言）；测试 52 → 58 例全绿。
 ## 0.3.5 — 2026-12-10
 
 **全面自检（第二批）：OA 模型密钥被拒不再把 CodeArts 账号标失效 + 10 项静默故障**
