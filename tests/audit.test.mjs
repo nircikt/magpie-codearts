@@ -376,7 +376,7 @@ test("refreshOnce：旧 token 被判死时救援同账号最新凭据，不判�
     const { join } = await import("node:path")
     const old = { ...testCred(), expires_at: new Date(Date.now() - 1000).toISOString() }
     const fresh = { ...old, security_token: "NEWEST", expires_at: new Date(Date.now() + 3600_000).toISOString() }
-    const akKey = createHash("sha256").update(old.access_key_id).digest("hex").slice(0, 24)
+    const akKey = createHash("sha256").update(old.session_id || old.access_key_id).digest("hex").slice(0, 24)
     mkdirSync(process.env.MAGPIE_CACHE_DIR, { recursive: true })
     writeFileSync(join(process.env.MAGPIE_CACHE_DIR, `codearts-current-${akKey}.json`), JSON.stringify({ at: Date.now(), cred: fresh }))
     const fetcher = async () => Response.json({ error: "invalid_grant", error_description: "STS5.1806 refresh token has been used" }, { status: 400 })
@@ -430,4 +430,44 @@ test("被动 401 但凭据未到期：不烧 token，503+kept 让宿主稍后重
     assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
     assert.equal(sts, 0, "伪过期不烧一次性 token")
   })
+})
+// ═══ 第三轮自检（0.3.8）回归 ═══════════════════════════════════════
+
+test("credentialOf 保留 session_id：续期不换会话槽（否则 TM.00001041 占满 3 槽）", async () => {
+  const { credentialOf, refreshOnce } = await import("../src/auth.mjs")
+  const cred = { ...testCred(), session_id: "STABLE-SESS", expires_at: new Date(Date.now() - 1000).toISOString() }
+  const parsed = credentialOf({ type: "oauth", access: JSON.stringify(cred) })
+  assert.equal(parsed.session_id, "STABLE-SESS", "KEYS 必须含 session_id")
+  const fetcher = async () => Response.json({ access_token: "A", refresh_token: "R2", expires_in: 7200, credentials: { access_key_id: "AK2", secret_access_key: "SK2", security_token: "T2", expiration: new Date(Date.now() + 3600_000).toISOString() } })
+  const { cred: next } = await refreshOnce(parsed, { fetcher, force: true })
+  assert.equal(next.session_id, "STABLE-SESS", "续期沿用旧 session_id")
+})
+
+test("救援指针按稳定键（session_id）：access_key_id 轮换后滞后实例仍能救援", async (t) => {
+  await withTempCache(t, async () => {
+    const { refreshOnce } = await import("../src/auth.mjs")
+    const { createHash } = await import("node:crypto")
+    const { writeFileSync, mkdirSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const old = { ...testCred(), access_key_id: "AK-OLD", session_id: "SESS-1", expires_at: new Date(Date.now() - 1000).toISOString() }
+    const fresh = { ...old, access_key_id: "AK-NEW", security_token: "NEWEST", expires_at: new Date(Date.now() + 3600_000).toISOString() }
+    const stableKey = createHash("sha256").update("SESS-1").digest("hex").slice(0, 24)
+    mkdirSync(process.env.MAGPIE_CACHE_DIR, { recursive: true })
+    writeFileSync(join(process.env.MAGPIE_CACHE_DIR, `codearts-current-${stableKey}.json`), JSON.stringify({ at: Date.now(), cred: fresh }))
+    const fetcher = async () => Response.json({ error: "invalid_grant", error_description: "STS5.1806 used" }, { status: 400 })
+    const out = await refreshOnce(old, { fetcher })
+    assert.equal(out.cred.security_token, "NEWEST")
+    assert.equal(out.cred.access_key_id, "AK-NEW", "ak 轮换也能靠 session 键救援")
+  })
+})
+
+test("非流式也注入 include_usage（折叠依赖末帧 usage）", async () => {
+  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "T" }
+  let sent
+  const fetcher = async (url, init) => {
+    sent = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body))
+    return new Response(contentSse("好"), { headers: { "content-type": "text/event-stream" } })
+  }
+  await sendChat({ cred, body: { model: "GLM-5.2", messages: [{ role: "user", content: "hi" }] }, callerStream: false, fetcher })
+  assert.equal(sent.stream_options.include_usage, true)
 })

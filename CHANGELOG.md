@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.3.8 — 2026-12-11
+
+**第三轮自检：救援指针键修正 + session_id 不再被剥掉 + 非流式 usage + 救援写回**
+
+- **救援指针改按稳定键**（`session_id` → 账号 id → ak）：实测 STS 每次续期 `access_key_id`
+  都轮换（HSTA… 各不相同），0.3.7 按 ak 写/读指针导致滞后实例**永远救援不到**；现按跨刷新
+  不变的 session_id 键，ak 轮换也能救回。
+- **`credentialOf` 的 KEYS 补 `session_id`**：原来解析凭据时把它剥掉，续期后 session_id 丢失
+  （会话头靠 identity 兜底才没占满槽）；现续期沿用旧 session_id。
+- **非流式也注入 `stream_options.include_usage`**：折叠依赖末帧 usage，原来只给流式注入。
+- **救援复用但凭据确实换了也写回**（被动续期 + OA renew）：否则记录停留旧 token 反复 401。
+- 测试 63 → 66 例全绿（session 保留 / ak 轮换救援 / 非流式 include_usage 三例）。
 ## 0.3.7 — 2026-12-11
 
 **续期功能优化：不烧一次性 token + 滞后实例救援 + 瞬态失败不判退出**

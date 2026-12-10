@@ -446,7 +446,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                 // 续期写回要带上刚补到的 Basic 对子：否则会把上一步写进记录的对子抹掉，
                 // 下次冷启动又得白跑一次 CLAW。合并基准取宿主最新记录，不用请求开头的旧快照。
                 const pairChanged = hydrated.model_app_key && officeAceCredentialOf(latest)?.model_app_key !== hydrated.model_app_key
-                if (!reused || pairChanged) {
+                if (!reused || pairChanged || next.security_token !== cred.security_token) {
                   await persistCredential(client, {
                     ...latest,
                     ...recordOf(next),
@@ -517,8 +517,11 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               if (expiredToken && reallyExpired) {
                 try {
                   const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch, force: true })
-                  // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）
-                  if (!reused) await persistCredential(client, { ...auth, ...recordOf(carryMaasFields(auth, next)), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
+                  // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）；
+                  // 救援复用（reused）但凭据确实换了也要写回，否则记录停留在旧 token 上反复 401
+                  if (!reused || next.security_token !== cred.security_token) {
+                    await persistCredential(client, { ...auth, ...recordOf(carryMaasFields(auth, next)), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
+                  }
                   cred = next
                   clearUsageCache()
                   res = await send(cred)

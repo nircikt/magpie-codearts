@@ -14,7 +14,7 @@ export const REDIRECT_PATH = "/oauth/callback"
 
 const TOKEN_TIMEOUT_MS = 30_000
 
-const KEYS = ["access_key_id", "secret_access_key", "security_token", "expires_at", "refresh_token", "code_verifier", "dpop_private_key_jwk"]
+const KEYS = ["access_key_id", "secret_access_key", "security_token", "expires_at", "refresh_token", "code_verifier", "dpop_private_key_jwk", "session_id"]
 
 /**
  * magpie 账号记录 → 我们的凭据对象。`access` 是 sign-in 时写入的 JSON 串。
@@ -216,17 +216,24 @@ if (!j?.cred?.security_token) return null
   }
 }
 
+/** 跨刷新稳定的账号键：access_key_id 每次续期都会换（HSTA… 轮换），
+ *  不能拿它做「最新凭据」指针的键，否则滞后实例永远找不到。session_id 跨刷新不变。 */
+function stableKeyOf(cred) {
+  return String(cred?.session_id || accountIdentityOf(cred).id || cred?.access_key_id || "")
+}
+
 function writeRefreshCache(path, cred) {
   try {
     mkdirSync(dirname(path), { recursive: true })
     const tmp = `${path}.tmp-${process.pid}`
     writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
     renameSync(tmp, path)
-    // 另写一份「该账号当前最新凭据」指针（按 access_key_id 键）：
+    // 另写一份「该账号当前最新凭据」指针（按稳定键）：
     // 拿着旧 refresh_token 的滞后实例即使过了结果缓存 TTL，也能靠它拿到新凭据，
     // 而不是去烧一枚已被用过的 token 然后被判死。
-    if (cred?.access_key_id) {
-      const cur = join(dirname(path), `codearts-current-${refreshKeyOf(cred.access_key_id)}.json`)
+    const stable = stableKeyOf(cred)
+    if (stable) {
+      const cur = join(dirname(path), `codearts-current-${refreshKeyOf(stable)}.json`)
       const tmp2 = `${cur}.tmp-${process.pid}`
       writeFileSync(tmp2, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
       renameSync(tmp2, cur)
@@ -239,9 +246,9 @@ function writeRefreshCache(path, cred) {
 /** 滞后实例救援：旧 token 被判死时，看看同账号是否已有别人刷出的新凭据。 */
 function rescueCurrent(cred) {
   try {
-    const ak = cred?.access_key_id
-    if (!ak) return null
-    const cur = join(cacheDirOf(), `codearts-current-${refreshKeyOf(ak)}.json`)
+    const stable = stableKeyOf(cred)
+    if (!stable) return null
+    const cur = join(cacheDirOf(), `codearts-current-${refreshKeyOf(stable)}.json`)
     const j = JSON.parse(readFileSync(cur, "utf8"))
     const c = j?.cred
     if (!c?.security_token || c.security_token === cred.security_token) return null

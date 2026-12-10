@@ -713,8 +713,9 @@ export async function sendChat({
   // 模型不接受某个参数时（thinking / tool_stream / reasoning_effort / stream_options）上游回 400，
   // 去掉那个参数重发一次 —— 总比让整条请求失败好（上游同样兜底）。
   let chatBody = body
-  // 流式调用方要 usage：OpenAI 协议默认不发，必须显式 include_usage（宿主计费/显示依赖它）
-  if (callerStream && chatBody.stream_options === undefined) {
+  // 调用方要 usage：OpenAI 协议默认不发，必须显式 include_usage（宿主计费/显示依赖它）；
+  // 非流式折叠同样依赖末帧 usage���所以两种形态都注入
+  if (chatBody.stream_options === undefined) {
     chatBody = { ...chatBody, stream_options: { include_usage: true } }
   }
   let outcome
