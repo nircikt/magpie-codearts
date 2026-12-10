@@ -189,9 +189,13 @@ export async function persistCredential(client, body, providerId) {
 // magpie 每个请求都可能重建插件宿主，内存 Map 拦不住并发，所以单飞落在进程外：
 // 文件锁 + 60 秒内同 refresh_token 的结果复用（谁先刷成，谁的结果大家共用）。
 
-const REFRESH_CACHE_MS = 60_000
+const REFRESH_CACHE_MS = 10 * 60_000
 const REFRESH_LOCK_STALE_MS = 20_000
 const REFRESH_WAIT_MS = 8_000
+// 还没到续期窗口就不打 STS：refresh_token 是一次性的，提前刷=白烧一枚。
+const REFRESH_SKIP_LEAD_MS = 5 * 60_000
+// 进程内单飞：文件锁拦跨进程，Map 拦同进程并发（少一次锁竞争+一次上游往返）。
+const inflight = new Map()
 
 function cacheDirOf() {
   return process.env.MAGPIE_CACHE_DIR || join(homedir(), ".cache", "magpie")
@@ -218,8 +222,34 @@ function writeRefreshCache(path, cred) {
     const tmp = `${path}.tmp-${process.pid}`
     writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
     renameSync(tmp, path)
+    // 另写一份「该账号当前最新凭据」指针（按 access_key_id 键）：
+    // 拿着旧 refresh_token 的滞后实例即使过了结果缓存 TTL，也能靠它拿到新凭据，
+    // 而不是去烧一枚已被用过的 token 然后被判死。
+    if (cred?.access_key_id) {
+      const cur = join(dirname(path), `codearts-current-${refreshKeyOf(cred.access_key_id)}.json`)
+      const tmp2 = `${cur}.tmp-${process.pid}`
+      writeFileSync(tmp2, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
+      renameSync(tmp2, cur)
+    }
   } catch {
     // 缓存写不进去只是少一次复用，不影响刷新本身
+  }
+}
+
+/** 滞后实例救援：旧 token 被判死时，看看同账号是否已有别人刷出的新凭据。 */
+function rescueCurrent(cred) {
+  try {
+    const ak = cred?.access_key_id
+    if (!ak) return null
+    const cur = join(cacheDirOf(), `codearts-current-${refreshKeyOf(ak)}.json`)
+    const j = JSON.parse(readFileSync(cur, "utf8"))
+    const c = j?.cred
+    if (!c?.security_token || c.security_token === cred.security_token) return null
+    const exp = Date.parse(String(c.expires_at ?? ""))
+    if (Number.isFinite(exp) && exp <= Date.now()) return null
+    return c
+  } catch {
+    return null
   }
 }
 
@@ -257,13 +287,21 @@ function releaseLock(path) {
 }
 
 /**
- * 刷新一次凭据，并发安全。返回 `{cred, reused}`。
- * `reused: true` 表示复用了别的实例 60 秒内的刷新结果（没再打上游）。
+ * 刷新一次凭据，并发安全。返回 `{cred, reused, skipped?}`。
+ * - `skipped: true`：凭据还没到续期窗口，原样返回，**不打 STS、不烧一次性 token**；
+ * - `reused: true`：复用了别的实例/本进程在缓存窗口内的刷新结果（没再打上游）；
+ * - 旧 token 被判死（STS5.1806）时先救援同账号最新凭据，救不到才抛 expired。
+ * `force: true` 跳过「还没到期就不刷」的判断（被动 401 续期用）。
  */
-export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT_MS } = {}) {
+export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT_MS, force = false } = {}) {
   const token = firstOf(cred?.refresh_token)
   if (!token) {
     throw Object.assign(new Error("CodeArts 凭据缺 refresh_token，请重新登录"), { signIn: "expired" })
+  }
+  // 还没到续期窗口：原样返回，避免提前烧掉一次性 refresh_token
+  const exp = Date.parse(String(cred?.expires_at ?? ""))
+  if (!force && Number.isFinite(exp) && exp - Date.now() > REFRESH_SKIP_LEAD_MS) {
+    return { cred, reused: true, skipped: true }
   }
   const dir = cacheDirOf()
   const key = refreshKeyOf(token)
@@ -273,25 +311,44 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
   const hit = readRefreshCache(cachePath)
   if (hit) return { cred: hit, reused: true }
 
-  const deadline = Date.now() + waitMs
-  for (;;) {
-    if (acquireLock(lockPath)) break
-    if (Date.now() > deadline) {
-      // 别人正在刷：不抢着再烧一次一次性 token，交给宿主下一轮
-      throw Object.assign(new Error("CodeArts 续期正在其他实例进行，稍后重试"), { signIn: "kept" })
+  // 进程内单飞：同进程并发只打一次上游
+  if (inflight.has(key)) return inflight.get(key)
+  const task = (async () => {
+    const deadline = Date.now() + waitMs
+    for (;;) {
+      if (acquireLock(lockPath)) break
+      if (Date.now() > deadline) {
+        // 别人正在刷：不抢着再烧一次一次性 token，交给宿主下一轮
+        throw Object.assign(new Error("CodeArts 续期正在其他实例进行，稍后重试"), { signIn: "kept" })
+      }
+      await sleep(200)
+      const shared = readRefreshCache(cachePath)
+      if (shared) return { cred: shared, reused: true }
     }
-    await sleep(200)
-    const shared = readRefreshCache(cachePath)
-    if (shared) return { cred: shared, reused: true }
-  }
-
+    try {
+      const again = readRefreshCache(cachePath)
+      if (again) return { cred: again, reused: true }
+      let next
+      try {
+        next = await refreshCredential(cred, fetcher)
+      } catch (e) {
+        // 旧 token 已被别人用过：救援同账号最新凭据，而不是把账号判死
+        if (e?.signIn === "expired" || isDeadRefreshToken(e?.message)) {
+          const rescued = rescueCurrent(cred)
+          if (rescued) return { cred: rescued, reused: true }
+        }
+        throw e
+      }
+      writeRefreshCache(cachePath, next)
+      return { cred: next, reused: false }
+    } finally {
+      releaseLock(lockPath)
+    }
+  })()
+  inflight.set(key, task)
   try {
-    const again = readRefreshCache(cachePath)
-    if (again) return { cred: again, reused: true }
-    const next = await refreshCredential(cred, fetcher)
-    writeRefreshCache(cachePath, next)
-    return { cred: next, reused: false }
+    return await task
   } finally {
-    releaseLock(lockPath)
+    inflight.delete(key)
   }
 }

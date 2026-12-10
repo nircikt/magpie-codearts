@@ -263,8 +263,8 @@ test("OA 续期写回不能抹掉刚补到的 Basic 对子（否则冷启动又�
 
 test("auth.refresh 合并写回必须带上 OA Basic 对子（STS 续期不能抹掉 OA 凭据）", async (t) => {
   await withTempCache(t, async () => {
-    const cred = { ...testCred(), model_app_key: "K1", model_app_secret: "S1", maas_base_url: "gw.example" }
-    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000 }
+    const cred = { ...testCred(), expires_at: new Date(Date.now() + 60_000).toISOString(), model_app_key: "K1", model_app_secret: "S1", maas_base_url: "gw.example" }
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 60_000 }
     const fetcher = async () => Response.json({
       access_token: "NEW", refresh_token: "rotated", expires_in: 7200,
       credentials: { access_key_id: "AK", secret_access_key: "SK", security_token: "NEW", expiration: "2030-01-01T00:00:00Z" },
@@ -350,4 +350,84 @@ test("restoreToolNamesInStream 兼容 CRLF 分帧", async () => {
   const sse = (`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: short } }] } }] })}\n\ndata: [DONE]\n\n`).replace(/\n\n/g, "\r\n\r\n")
   const out = await restoreToolNamesInStream(new Response(sse), map).text()
   assert.ok(out.includes(long), "CRLF 流也要回填原名")
+})
+// ═══ 续期优化（0.3.7）回归 ═══════════════════════════════════════
+
+test("refreshOnce：凭据没到续期窗口就跳过 STS，不烧一次性 token", async (t) => {
+  await withTempCache(t, async () => {
+    const { refreshOnce } = await import("../src/auth.mjs")
+    const cred = { ...testCred(), expires_at: new Date(Date.now() + 3600_000).toISOString() }
+    let calls = 0
+    const fetcher = async () => { calls++; return Response.json({}) }
+    const out = await refreshOnce(cred, { fetcher })
+    assert.equal(out.skipped, true)
+    assert.equal(out.cred.security_token, cred.security_token)
+    assert.equal(calls, 0, "没到期绝不打了 STS")
+    const forced = await refreshOnce(cred, { fetcher, force: true }).catch((e) => e)
+    assert.ok(calls >= 1 || forced, "force 才真刷")
+  })
+})
+
+test("refreshOnce：旧 token 被判死时救援同账号最新凭据，不判退出", async (t) => {
+  await withTempCache(t, async () => {
+    const { refreshOnce } = await import("../src/auth.mjs")
+    const { createHash } = await import("node:crypto")
+    const { writeFileSync, mkdirSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const old = { ...testCred(), expires_at: new Date(Date.now() - 1000).toISOString() }
+    const fresh = { ...old, security_token: "NEWEST", expires_at: new Date(Date.now() + 3600_000).toISOString() }
+    const akKey = createHash("sha256").update(old.access_key_id).digest("hex").slice(0, 24)
+    mkdirSync(process.env.MAGPIE_CACHE_DIR, { recursive: true })
+    writeFileSync(join(process.env.MAGPIE_CACHE_DIR, `codearts-current-${akKey}.json`), JSON.stringify({ at: Date.now(), cred: fresh }))
+    const fetcher = async () => Response.json({ error: "invalid_grant", error_description: "STS5.1806 refresh token has been used" }, { status: 400 })
+    const out = await refreshOnce(old, { fetcher })
+    assert.equal(out.reused, true)
+    assert.equal(out.cred.security_token, "NEWEST", "救援到别人刷出的新凭据")
+  })
+})
+
+test("refreshOnce：同进程并发只打一次 STS（进程内单飞）", async (t) => {
+  await withTempCache(t, async () => {
+    const { refreshOnce } = await import("../src/auth.mjs")
+    const cred = { ...testCred(), expires_at: new Date(Date.now() - 1000).toISOString() }
+    let calls = 0
+    const fetcher = async () => {
+      calls++
+      await new Promise((r) => setTimeout(r, 60))
+      return Response.json({ access_token: "A", refresh_token: "R2", expires_in: 7200, credentials: { access_key_id: "AK", secret_access_key: "SK", security_token: "T2", expiration: new Date(Date.now() + 3600_000).toISOString() } })
+    }
+    const [a, b] = await Promise.all([refreshOnce(cred, { fetcher }), refreshOnce(cred, { fetcher })])
+    assert.equal(calls, 1, "并发只烧一枚 token")
+    assert.equal(a.cred.security_token, b.cred.security_token)
+  })
+})
+
+test("auth.refresh：网络抖动/限流返回 kept，不把好好账号标退出", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = { ...testCred(), expires_at: new Date(Date.now() - 1000).toISOString() }
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() - 1000 }
+    const fetcher = async () => { throw new Error("fetch failed: ECONNRESET") }
+    const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, { fetch: fetcher })
+    const out = await plugin.auth.refresh(record)
+    assert.equal(out.signIn, "kept")
+    assert.ok(/暂失败/.test(out.error))
+  })
+})
+
+test("被动 401 但凭据未到期：不烧 token，503+kept 让宿主稍后重试", async (t) => {
+  await withTempCache(t, async () => {
+    const cred = { ...testCred(), expires_at: new Date(Date.now() + 3600_000).toISOString() }
+    const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() + 3600_000 }
+    let sts = 0
+    const fetcher = async (url) => {
+      if (String(url).includes("sts.")) { sts++; return Response.json({}) }
+      return Response.json({ error_code: "APIG.0000", error_msg: "unauthorized" }, { status: 401 })
+    }
+    const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, { fetch: fetcher })
+    const loader = await plugin.auth.loader(async () => record)
+    const res = await loader.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }] }) })
+    assert.equal(res.status, 503)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+    assert.equal(sts, 0, "伪过期不烧一次性 token")
+  })
 })

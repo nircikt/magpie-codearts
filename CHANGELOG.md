@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.3.7 — 2026-12-11
+
+**续期功能优化：不烧一次性 token + 滞后实例救援 + 瞬态失败不判退出**
+
+- **没到续期窗口不打 STS**：`refreshOnce` 默认跳过 `expires_at` 仍在 5min 窗口外的凭据
+  （`skipped:true`），主动续期/OA renew 不再提前烧掉一次性 refresh_token；`force:true` 才真刷。
+- **滞后实例救援**：每次成功续期另写 `codearts-current-<ak>.json` 指针；拿旧 token 的实例
+  即使过了结果缓存 TTL，被判死（STS5.1806）时先救援同账号最新凭据，救不到才抛 expired。
+  结果缓存 TTL 60s → 10min，覆盖宿主重建/多进程滞后。
+- **进程内单飞**：文件锁拦跨进程之外再加 Map 单飞，同进程并发只打一次 STS。
+- **瞬态失败不判退出**：`auth.refresh` 网络抖动/限流/别人正在刷 → 返回 `{signIn:"kept"}`；
+  只有 invalid_grant/缺 refresh_token 才 expired。
+- **伪过期不续期**：被动 401 但 `expires_at` 仍远在未来（WAF/时钟/网关抖动）→ 不烧 token，
+  503+kept+Retry-After 让宿主稍后重试；真过期才 force 续期+重发。
+- **OA renew 省一次 STS**：凭据没到期只重跑 CLAW 补对子；对子变化也写回（原来仅 !reused 才写）。
+- 测试 58 → 63 例全绿（新增 skip/救援/单飞/kept/伪过期 五例）。
 ## 0.3.6 — 2026-12-10
 
 **第二轮 skill 对照自检：续期保 OA 凭据 + 429/余额语义 + 看门狗只认真帧 + 目录/额度提速**

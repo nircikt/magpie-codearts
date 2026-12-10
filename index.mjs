@@ -325,7 +325,15 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
       async refresh(auth) {
         const cred = credentialOfAny(auth)
         if (!cred) throw Object.assign(new Error("CodeArts 未登录"), { signIn: "expired" })
-        const { cred: next } = await refreshOnce(cred, { fetcher: hostFetch })
+        let next
+        try {
+          ;({ cred: next } = await refreshOnce(cred, { fetcher: hostFetch }))
+        } catch (e) {
+          // 真死（invalid_grant/缺 refresh_token）才判退出；网络抖动/限流/别人正在刷
+          // 一律 kept，让宿主下一轮再试，别把好好账号标「已退出登录」。
+          if (e?.signIn === "expired") throw e
+          return { signIn: "kept", error: `CodeArts 续期暂失败：${e?.message ?? e}` }
+        }
         clearUsageCache()
         const identity = accountIdentityOf(next)
         return {
@@ -431,12 +439,14 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               // APIG.1009 = 模型密钥被拒（不是登录失效）：续期换发一次再重发，
               // 指纹没变就不重发（上游 PR #1246）。续期结果走宿主合并写回。
               const renew = async () => {
+                // 非 force：凭据没到续期窗口就跳过 STS（不烧一次性 token），只重跑 CLAW 补对子
                 const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
                 const hydrated = await withMaas({ ...next }, hostFetch, { force: true })
-                if (!reused) {
-                  // 续期写回要带上刚补到的 Basic 对子：否则会把上一步写进记录的对子抹掉，
-                  // 下次冷启动又得白跑一次 CLAW。合并基准取宿主最新记录，不用请求开头的旧快照。
-                  const latest = (await getAuth()) ?? auth
+                const latest = (await getAuth()) ?? auth
+                // 续期写回要带上刚补到的 Basic 对子：否则会把上一步写进记录的对子抹掉，
+                // 下次冷启动又得白跑一次 CLAW。合并基准取宿主最新记录，不用请求开头的旧快照。
+                const pairChanged = hydrated.model_app_key && officeAceCredentialOf(latest)?.model_app_key !== hydrated.model_app_key
+                if (!reused || pairChanged) {
                   await persistCredential(client, {
                     ...latest,
                     ...recordOf(next),
@@ -499,9 +509,14 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               // 过期判据：401，或 STS 临时凭据过期（400 APIG.0602，见 chat.mjs）
               const expiredToken =
                 e?.signIn === "expired" || e?.status === 401 || /APIG\.0602|security token has expired/i.test(String(e?.message))
-              if (expiredToken) {
+              // 401 但凭据明明还没到期 = 伪过期（WAF/时钟/网关抖动）：不烧一次性 token，
+              // 原样 kept 返回让宿主换账号/稍后重试，而不是把好好账号续死。
+              const reallyExpired =
+                /APIG\.0602|security token has expired/i.test(String(e?.message)) ||
+                expiresMsOf(cred) <= Date.now() + 60_000
+              if (expiredToken && reallyExpired) {
                 try {
-                  const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
+                  const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch, force: true })
                   // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）
                   if (!reused) await persistCredential(client, { ...auth, ...recordOf(carryMaasFields(auth, next)), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
                   cred = next
@@ -510,10 +525,15 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                 } catch (refreshError) {
                   const gone = refreshError?.signIn === "expired"
                   return Response.json(
-                    { error: { message: `CodeArts 登录已失效：${refreshError?.message ?? refreshError}` } },
-                    { status: 401, headers: { "X-Magpie-Sign-In": gone ? "expired" : "kept" } },
+                    { error: { message: gone ? `CodeArts 登录已失效：${refreshError?.message ?? refreshError}` : `CodeArts 续期暂失败（稍后重试）：${refreshError?.message ?? refreshError}` } },
+                    { status: gone ? 401 : 503, headers: { "X-Magpie-Sign-In": gone ? "expired" : "kept", ...(gone ? {} : { "Retry-After": "5" }) } },
                   )
                 }
+              } else if (expiredToken) {
+                return Response.json(
+                  { error: { message: `CodeArts 上游 401 但凭据未到期（疑似网关/WAF 抖动），未续期：${String(e?.message ?? e).slice(0, 200)}` } },
+                  { status: 503, headers: { "X-Magpie-Sign-In": "kept", "Retry-After": "5" } },
+                )
               } else {
                 // 上游错误帧（无权调用/模型未发布）与空流都带 diag：原样给宿主，
                 // 别再让它显示「an empty reply」这种无信息量的 502
