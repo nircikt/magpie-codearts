@@ -1,5 +1,51 @@
 # 更新记录
 
+## 0.3.10 — 2026-12-12
+
+**第十九轮自检：修回被注释吞掉的 `session_id`；账号库改原子写并认 `MAGPIE_CONFIG_DIR`。**
+
+### 缺陷 1（P1）：`credentialFromTokenResponse` 从不写 `session_id`
+
+`src/auth.mjs` 里那段注释的末行本该是一行代码，却写成了
+
+```js
+// 一分钟内几次续期就把账号的 3 个槽占满（TM.00001041）。`r`n    session_id: keepSessionId ?? randomSessionSeed(),
+```
+
+反引号包着的 `r`n 是字面量而不是转义，`session_id:` 整句留在注释里。后果：
+每次签发凭据都不带 `session_id`，`refreshCredential` 的「沿用旧槽」永远拿到
+`undefined` → 每次续期新建会话槽，一分钟内几次就把账号 3 个槽占满
+（TM.00001041）；`sessionIdsOf`、`officeace.mjs` 的按 session 归并也全部退化成
+按 `access_key_id` 归并（而 `access_key_id` 每次续期都变）。
+
+修复：注释与赋值分两行，赋值为 `session_id: keepSessionId ?? randomSessionSeed()`。
+
+### 缺陷 2（P1）：账号库写入非原子，且忽略 `MAGPIE_CONFIG_DIR`
+
+`persistOAuthCredential` 用 `writeFileSync(authPath, …)` 直接覆盖整个
+`plugin-auth.json`（全部 provider、全部账号）；进程在写一半时被杀就是半截
+JSON —— 与本工作区「停 magpie 抹 key」事故同源的破坏面。同时它把路径写死
+`~/.config/magpie`，而 `PENDING_FILE()` 认 `MAGPIE_CONFIG_DIR`：设了该环境变量
+（便携装机、多实例、测试）时登录「成功」但账号出现在另一个目录。
+账号库不存在时 `JSON.parse(readFileSync(...))` 还会直接抛（首装写不进账号）。
+
+修复：`configDir()` 统一解析顺序（`MAGPIE_CONFIG_DIR` → `~/.config/magpie`），
+`writeJsonAtomic()`（同目录 tmp + `renameSync`，失败清 tmp，0600），ENOENT 按
+空库处理，损坏的账号库显式抛出（不静默覆盖别的账号）。
+
+### 缺陷 3（P2）：签到账本同样非原子；路径忽略 `MAGPIE_CONFIG_DIR`
+
+`src/checkin.mjs` 的 `saveLedger` 直接覆盖 `codearts-checkins.json`，崩溃留
+半截 JSON → `loadLedger` 解析失败 → 当天已确认记录全丢 → 重复 `POST claim`。
+现改为 tmp + rename，路径解析与 `oauth.mjs` 一致（`MAGPIE_CODEARTS_LEDGER`
+优先）。
+
+### 测试
+
+`tests/round21-session-persist-1310.test.mjs`（6 例）：签发带 session_id、
+续期不换槽、账号库落在 `MAGPIE_CONFIG_DIR`、首装无账号库也能写、同账号单槽/
+换账号新增槽、pending 与账本无 tmp 残留、损坏账号库不静默覆盖。
+全库 76/76 绿。
 ## 0.3.9 — 2026-12-11
 
 **第四轮自检：OA 续期重发带新对子 + 空回复归一 + 稳定缓存键 + max_completion_tokens 归一**

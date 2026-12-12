@@ -2,9 +2,9 @@
 // 关键：回调成功后必须 307 跳回 portal/login?login_succeed=true —— 华为云
 // 靠这个跳转完成 SSO 上下文；直接回 200 会让 magpie 判「sign-in failed」。
 import { createServer } from "node:http"
-import { readFileSync, writeFileSync, unlinkSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { randomHex } from "./util.mjs"
 import { generatePkcePair, generateDpopKeyPair } from "./crypto.mjs"
 import { exchangeAuthorizationCode, CLIENT_ID, REDIRECT_PATH } from "./auth.mjs"
@@ -25,14 +25,37 @@ const LOGIN_PLUGIN_VERSION = "5.2.0"
 const MIN_CALLBACK_PORT = 10000
 const CALLBACK_PORT_TRIES = 20
 const PENDING_FILE = () =>
-  join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), "codearts-oauth-pending.json")
+  join(configDir(), "codearts-oauth-pending.json")
+
+/**
+ * magpie 账号库所在目录。
+ * 0.3.10：原来 persistOAuthCredential 写死 `~/.config/magpie`，而 PENDING_FILE
+ * 认 MAGPIE_CONFIG_DIR —— 设了该环境变量（测试、便携装机、多实例）时，
+ * pending 文件写到 A 目录、账号却写进 B 目录，登录「成功」但账号不出现。
+ */
+function configDir() {
+  return process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie")
+}
+
+/** 原子替换：先写同目录临时文件再 rename，崩溃时不会留下半截账号库。 */
+function writeJsonAtomic(path, value) {
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch (error) {
+    try { unlinkSync(tmp) } catch { /* 临时文件可能都没建起来 */ }
+    throw error
+  }
+}
 
 /** 把一次成功的 OAuth 凭据直接写进 magpie 账号槽（不依赖 magpie 调 callback）。
  *  magpie GUI 登录流程中插件实例会被重建，callback 可能永远不被调用；
  *  回调服务器拿到 token 后自己落盘，才是可靠的写入路径。 */
 export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, providerId = "codearts") {
-  const dir = join(homedir(), ".config", "magpie")
-  const authPath = join(dir, "plugin-auth.json")
+  const authPath = join(configDir(), "plugin-auth.json")
   const c = token?.credentials
   if (!c?.access_key_id || !c?.secret_access_key) return null
   const cred = {
@@ -45,8 +68,21 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
     dpop_private_key_jwk: privateKeyJwk,
     session_id: c.access_key_id.slice(0, 16),
   }
-  const auth = JSON.parse(readFileSync(authPath, "utf8"))
-  const old = JSON.parse(auth[providerId]?.access ?? "{}")
+  // 账号库不存在时按空库处理：旧写法 JSON.parse 直接抛，首装用户永远写不进账号。
+  let auth = {}
+  try {
+    const raw = readFileSync(authPath, "utf8").trim()
+    if (raw) auth = JSON.parse(raw)
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error
+  }
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) auth = {}
+  let old = {}
+  try {
+    old = JSON.parse(auth[providerId]?.access ?? "{}") ?? {}
+  } catch {
+    old = {}
+  }
   const same = old.access_key_id === c.access_key_id
   const key = same ? providerId : `${providerId}#${c.access_key_id.slice(-8)}`
   auth[key] = {
@@ -57,7 +93,7 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
     accountId: c.access_key_id.slice(0, 16),
     uid: c.access_key_id.slice(0, 16),
   }
-  writeFileSync(authPath, JSON.stringify(auth, null, 2))
+  writeJsonAtomic(authPath, auth)
   return key
 }
 

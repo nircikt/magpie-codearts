@@ -47,8 +47,12 @@ export function credentialFromTokenResponse(token, codeVerifier, keyPair, keepSe
     refresh_token: token?.refresh_token,
     code_verifier: codeVerifier,
     dpop_private_key_jwk: keyPair.privateKeyJwk,
-// 续期必须沿用旧 session_id：它决定 x-ot-session-id，换掉就换会话槽，
-    // 一分钟内几次续期就把账号的 3 个槽占满（TM.00001041）。`r`n    session_id: keepSessionId ?? randomSessionSeed(),
+    // 续期必须沿用旧 session_id：它决定 x-ot-session-id，换掉就换会话槽，
+    // 一分钟内几次续期就把账号的 3 个槽占满（TM.00001041）。
+    // 0.3.10：这一行以前被上一行注释里的一串字面量 `` `r`n `` 吞掉，整句变成注释
+    // 的一部分 —— 于是每次签发都不写 session_id，续期必换槽，且 sessionIdsOf/
+    // officeace 的「按 session 归并」全部退化成按 access_key_id 归并。
+    session_id: keepSessionId ?? randomSessionSeed(),
   }
 }
 

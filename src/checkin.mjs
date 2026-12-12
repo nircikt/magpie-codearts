@@ -3,16 +3,21 @@
 // POST /v1/ops/claim → 响应带 benefit.id 时 POST /v1/ops/confirm（否则积分 pending）。
 // 幂等：已 CLAIMED 的活动判「今天已领取」；ledger 记录当天已确认的 campaignId，
 // 失败/未确认的留到下次再试。outcome 走 magpie 契约六个合法值。
-import { readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { beijingDay } from "./util.mjs"
 import { dailyCampaigns, claimCampaign, confirmCampaign } from "./api.mjs"
 
 const CREDIT_DAYS = 30
 
+// 0.3.10：账本路径原来写死 ~/.config/magpie，忽略 MAGPIE_CONFIG_DIR（便携装机/
+// 多实例时写到别的实例目录）。与 oauth.mjs 的 configDir() 保持同一解析顺序。
 function ledgerFile() {
-  return process.env.MAGPIE_CODEARTS_LEDGER || join(homedir(), ".config", "magpie", "codearts-checkins.json")
+  return (
+    process.env.MAGPIE_CODEARTS_LEDGER ||
+    join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), "codearts-checkins.json")
+  )
 }
 
 function loadLedger(day) {
@@ -28,8 +33,20 @@ function loadLedger(day) {
 }
 
 function saveLedger(state) {
+  // 0.3.10：改成原子替换。旧写法直接覆盖账本文件，进程在写一半时被杀（magpie
+  // 退出、装机重启）会留下半截 JSON，下次 loadLedger 解析失败 → 当天已领取
+  // 记录全部丢失 → 重复 POST claim。
   try {
-    writeFileSync(ledgerFile(), JSON.stringify(state, null, 2))
+    const path = ledgerFile()
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+    try {
+      writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
+      renameSync(tmp, path)
+    } catch (error) {
+      try { unlinkSync(tmp) } catch { /* 临时文件可能没建起来 */ }
+      throw error
+    }
   } catch {
     // 写失败不影响结果（下次重试）
   }
