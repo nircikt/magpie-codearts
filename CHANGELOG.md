@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.3.11 — 2026-12-12
+
+**SDK-HMAC 签名头一致性 + OfficeAce 错误诊断（P2/P3）。**
+
+- `src/sign.mjs`：非 GET 不再无条件覆盖调用方显式 `content-type`（旧版按旧值签名、按 `application/json` 发出，charset 丢失且服务端严格验签会失败）；只有调用方没给时才补默认值。
+- `src/officeace.mjs`：非 2xx 收上游 `code/message/msg`（最多 8KiB 读入、300 字输出，长令牌打码），不再只抛 `HTTP xxx` 让 `withMaas` 的 catch 吞成空壳 502。
+- 新增 `tests/audit-round11-sign-error.test.mjs` 6 条；旧源 2/6 绿、4 条红，新源 6/6 绿；全量 **76 → 82**，check 54 assertions OK。
+
 ## 0.3.10 — 2026-12-12
 
 **第十九轮自检：修回被注释吞掉的 `session_id`；账号库改原子写并认 `MAGPIE_CONFIG_DIR`。**

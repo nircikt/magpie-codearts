@@ -42,7 +42,13 @@ export async function signRequestHuawei(ak, sk, securityToken, method, urlStr, b
   headers.set("x-sdk-content-sha256", payloadHash)
   if (securityToken) headers.set("x-security-token", securityToken)
   if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers.set(k.toLowerCase(), v)
-  if (String(method).toUpperCase() !== "GET") headers.set("content-type", "application/json")
+  // 1.0.26：只有调用方没给 content-type 时才补 application/json。旧版非 GET 无条件覆盖，
+  // 而 44 行已把调用方的值放进了签名头集合 —— 「签的名 ≠ 发出的头」，服务端严格验签必失败；
+  // 顺带把 officeace 显式传的 `application/json;charset=utf8` 的 charset 一起吃掉了。
+  // 对照 src/v11.mjs:29 的 POST 正确保留 charset。
+  if (String(method).toUpperCase() !== "GET" && !headers.has("content-type")) {
+    headers.set("content-type", "application/json")
+  }
 
   const canonical = buildCanonicalRequest(String(method).toUpperCase(), uri, query, headers, payloadHash)
   const canonicalHash = await sha256Hex(utf8(canonical))

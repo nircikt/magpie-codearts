@@ -21,6 +21,33 @@ export const OA_SUBSCRIPTION_PATH = "/v1/subscription"
 export const OA_BONUS_CLAIM_PATH = "/v1/subscription/bonus/claim"
 export const OA_MAAS_MARKET_BASE = "https://api.modelarts-maas.com"
 
+/**
+ * 1.0.26：把上游非 2xx 的 code/message/msg 收进错误里，最多 300 字。
+ * 旧版这里只抛 `HTTP ${res.status}`，withMaas 的 `.catch(() => null)` 又把原文吞掉，
+ * loader 最终只给 `502 {"error":{"message":"unused"}}`，4xx 排障只能抓包。
+ * 凭据/令牌只留后 4 位；响应体最多读 8 KiB，避免大 HTML 反噬。
+ */
+async function failureMessage(prefix, res) {
+  let detail = ""
+  try {
+    const raw = await res.text()
+    if (typeof raw === "string") {
+      const sliced = raw.slice(0, 8 * 1024)
+      try {
+        const body = JSON.parse(sliced)
+        const code = body?.code ?? body?.error_code ?? body?.error?.code ?? ""
+        const msg = body?.message ?? body?.msg ?? body?.desc ?? body?.error?.message ?? ""
+        detail = [code, msg].filter(Boolean).join(" ")
+      } catch {
+        detail = sliced.replace(/\s+/g, " ").trim()
+      }
+    }
+  } catch {}
+  detail = detail.replace(/(?:[A-Za-z0-9_-]{24,})/g, (s) => `***${s.slice(-4)}`)
+  const full = `${prefix}：HTTP ${res.status}${detail ? ` ${detail}` : ""}`
+  return full.length > 300 ? `${full.slice(0, 297)}…` : full
+}
+
 /** 登录前就展示的模型（catalog ∩ rates 的实测集）。 */
 export const OA_FALLBACK_MODELS = {
   "glm-5.3": { name: "GLM-5.3", context: 1_000_000, output: 128_000 },
@@ -121,7 +148,7 @@ export async function fetchMaasInfo(cred, fetcher = globalThis.fetch) {
     if (k !== "host") headers.set(k, v)
   })
 const res = await fetcher(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) })
-  if (!res.ok) throw new Error(`OfficeAce 权限校验失败：HTTP ${res.status}`)
+  if (!res.ok) throw new Error(await failureMessage("OfficeAce 权限校验失败", res))
   const body = await res.json().catch(() => null)
   const info = body?.subscription?.model_info
   const auth = info?.model_auth_info
@@ -155,7 +182,7 @@ export async function subscribeMaas(cred, fetcher = globalThis.fetch) {
     if (k !== "host") headers.set(k, v)
   })
   const res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) })
-  if (!res.ok) throw new Error(`OfficeAce 接入模型失败：HTTP ${res.status}`)
+  if (!res.ok) throw new Error(await failureMessage("OfficeAce 接入模型失败", res))
   const body = await res.json().catch(() => null)
   const info = body?.model_info ?? body?.subscription?.model_info
   const auth = info?.model_auth_info
