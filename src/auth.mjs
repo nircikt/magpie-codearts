@@ -499,7 +499,7 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
   if (dead && Date.now() - Number(dead.at ?? 0) < DEAD_TOKEN_COOLDOWN_MS) {
     throw Object.assign(
       new Error(`CodeArts refresh token 已失效（${dead.error ?? "used"}），救援冷却中；若未自动恢复请重新登录`),
-      { signIn: "kept", retryAfter: 30 },
+      { signIn: "kept", code: "CODEARTS_DEAD_TOKEN", retryAfter: 30 },
     )
   }
   // 还没到续期窗口：原样返回，避免提前烧掉一次性 refresh_token
@@ -553,7 +553,7 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
           writeDead(token, e?.message ?? e)
           throw Object.assign(
             new Error(`CodeArts refresh token 已被使用，等待救援或重新登录：${e?.message ?? e}`),
-            { signIn: "kept", retryAfter: 30 },
+            { signIn: "kept", code: "CODEARTS_DEAD_TOKEN", retryAfter: 30 },
           )
         }
         throw e

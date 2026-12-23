@@ -152,3 +152,13 @@ test("宿主 5 分钟提前续期窗口内，凭据到期前 4.5 分钟必须真
     assert.equal(out.cred.security_token, "NEW")
   })
 })
+
+test("auth.refresh 对死 token 抛 kept 错误（不返回 kept 对象，避免宿主误发 renewed 清 lapsed）", async (t) => {
+  await withTempEnv(t, async () => {
+    const { CodeArtsPlugin } = await import("../index.mjs")
+    const old = makeCred()
+    const record = { type: "oauth", access: JSON.stringify(old), refresh: old.refresh_token, expires: Date.now() - 1000 }
+    const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, { fetch: stsUsed() })
+    await assert.rejects(plugin.auth.refresh(record), (e) => e.signIn === "kept" && e.code === "CODEARTS_DEAD_TOKEN")
+  })
+})

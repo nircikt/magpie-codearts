@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.3.14 — 2026-12-24
+
+`auth.refresh` 对一次性 refresh_token 已用尽（`CODEARTS_DEAD_TOKEN`）**抛出 `signIn:"kept"`**
+而不是返回 kept 对象：宿主对返回的任何对象都会发 `signIn "renewed"` 并误清 `logins.json`
+的 `lapsed` 告警，同时绕过 `retryAfter` 退避；抛出后宿主按 30s→30min 退避重试且不误报成功。
+新增 1 条回归，全量 **88 → 89**，`scripts/check.mjs` 54 assertions OK。
+
 ## 0.3.13 — 2026-12-24
 
 **一次性 refresh_token 持久化救援 + 终态冷却，修复「插件突然要求重新登录」。**

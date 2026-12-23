@@ -331,7 +331,10 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
         } catch (e) {
           // 真死（invalid_grant/缺 refresh_token）才判退出；网络抖动/限流/别人正在刷
           // 一律 kept，让宿主下一轮再试，别把好好账号标「已退出登录」。
-          if (e?.signIn === "expired") throw e
+          // 一次性 token 已用尽（CODEARTS_DEAD_TOKEN）必须 throw 而不是返回 kept 对象：
+          // 宿主对 auth.refresh 返回的任何对象都会发 signIn "renewed" 并误清 lapsed 告警，
+          // 也不走 retryAfter 退避；throw signIn:"kept" 才会按退避重试且不误报成功。
+          if (e?.signIn === "expired" || e?.code === "CODEARTS_DEAD_TOKEN") throw e
           return { signIn: "kept", error: `CodeArts 续期暂失败：${e?.message ?? e}` }
         }
         clearUsageCache()
