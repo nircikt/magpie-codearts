@@ -1,5 +1,42 @@
 # 更新记录
 
+## 0.3.13 — 2026-12-24
+
+**一次性 refresh_token 持久化救援 + 终态冷却，修复「插件突然要求重新登录」。**
+
+### 现场根因
+
+华为云 STS 的 refresh_token 是一次性的；2026-12-23 06:05:37 签发的 token（`iat`，
+hash `453fb8c7…`，对应 access 到期 08:05:37+08）在约 08:00 被消费后，轮换出的
+新 token 没有落盘，且 `~/.cache/magpie` 里的刷新缓存/current 指针缺失。09:08:49
+宿主插件重载后拿旧 token 请求 STS，上游回 `400 STS5.1806 invalid refresh token:
+'the refresh token has been used'`，插件直接抛 `signIn:"expired"`，宿主把账号
+永久标记 `sign in again`（`signin-alerts.json` 记录 `lapsed CodeArts`）；此后
+每轮重试都拿同一枚已用 token 打 STS，持续刷 1806 错误。
+
+### 修复
+
+- `src/auth.mjs` 刷新成功后把完整凭据原子写进**配置目录**的耐用账本
+  `codearts-credential-<stable>.json`（不再只靠易被清的 `~/.cache`），且 current
+  指针只按 `expires_at` 单调前移，临时文件名带随机后缀避免碰撞。
+- 打 STS 前先读权威 `plugin-auth.json`（含 `.bak`）做 CAS 检查：若磁盘已是同账号
+  更新的 refresh_token，直接复用，绝不烧手上旧 token；STS5.1806 时沿耐用账本 /
+  缓存 / 账号库备份救援同账号最新凭据。
+- 救援失败时写入持久死 token 标记并进入 `kept` 冷却（15 分钟），不再一次 1806
+  就把账号永久判死、也不反复打 STS；超过 30 分钟仍救不回来才抛 `expired` 让宿主
+  提示重新登录。
+- 锁按**账号稳定键**（不再按 token）分片，陈旧锁用原子 `rename` 抢占并校验内容、
+  释放时读回比对 owner；锁过期 20s → 90s（大于 STS 30s 超时），防止慢请求被抢锁
+  导致双持锁烧同一枚一次性 token。
+- `src/oauth.mjs` / `index.mjs`：登录回调、pending、plugin-auth 共用同一枚
+  `session_id`；loader 被动续期写回前重读宿主最新记录，避免旧快照倒退覆盖新 token。
+- 新增 `tests/refresh-durability.test.mjs` 7 例：缓存被清后耐用账本救援、CAS 零上游、
+  死 token 冷却→硬上限 expired、陈旧锁 rename 抢占、活跃锁保护、宿主 5 分钟 lead
+  真刷新。全量 **82 → 88**，`scripts/check.mjs` 54 assertions OK。
+
+**注意**：本事故中轮换出的新 token 已不在本机任何文件/备份/缓存中，本次修复无法
+事后救回该账号；装机后需重新登录一次，此后轮换 token 由耐用账本保底。
+
 ## 0.3.12 — 2026-12-16
 
 精简 README 至参考仓库的安装、备份、验证、开发格式；修正插件摘要拼写，并改用固定版本发布标签。

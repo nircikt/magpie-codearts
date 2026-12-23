@@ -194,10 +194,18 @@ export async function persistCredential(client, body, providerId) {
 // 文件锁 + 60 秒内同 refresh_token 的结果复用（谁先刷成，谁的结果大家共用）。
 
 const REFRESH_CACHE_MS = 10 * 60_000
-const REFRESH_LOCK_STALE_MS = 20_000
+// 必须大于 TOKEN_TIMEOUT_MS（30s）：慢请求期间别的实例不能把活跃锁当死锁抢走。
+const REFRESH_LOCK_STALE_MS = 90_000
 const REFRESH_WAIT_MS = 8_000
-// 还没到续期窗口就不打 STS：refresh_token 是一次性的，提前刷=白烧一枚。
+// 距离到期还大于 5 分钟就不打 STS：refresh_token 是一次性的，提前刷=白烧一枚。
+// 与宿主 REFRESH_LEAD_MS（5min）对齐：进入宿主提前续期窗口才真刷，
+// 切勿调小（调小会让宿主 5min 提前续期时跳过 STS、把旧凭据原样交还宿主）。
 const REFRESH_SKIP_LEAD_MS = 5 * 60_000
+// STS5.1806（refresh token has been used）发生在「别人已经刷走一枚新 token、
+// 但本地记录/缓存没落下」时。先给一段救援冷却，别把账号立刻判死；
+// 超过硬上限仍救不回来才判 expired 让宿主提示重新登录。
+const DEAD_TOKEN_COOLDOWN_MS = 15 * 60_000
+const DEAD_TOKEN_EXPIRE_AFTER_MS = 30 * 60_000
 // 进程内单飞：文件锁拦跨进程，Map 拦同进程并发（少一次锁竞争+一次上游往返）。
 const inflight = new Map()
 
@@ -205,16 +213,49 @@ function cacheDirOf() {
   return process.env.MAGPIE_CACHE_DIR || join(homedir(), ".cache", "magpie")
 }
 
+/**
+ * 持久化凭据/死 token 标记的目录：生产环境是 magpie 配置目录（~/.config/magpie），
+ * 不会被清缓存工具扫掉；测试里设置 MAGPIE_CACHE_DIR 时跟随临时目录隔离。
+ */
+function durableDirOf() {
+  return process.env.MAGPIE_CONFIG_DIR || process.env.MAGPIE_CACHE_DIR || join(homedir(), ".config", "magpie")
+}
+
+function readJsonSafe(path) {
+  try {
+    const j = JSON.parse(readFileSync(path, "utf8"))
+    return j && typeof j === "object" ? j : null
+  } catch {
+    return null
+  }
+}
+
+function writeJsonAtomic(path, value) {
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 })
+    renameSync(tmp, path)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function refreshKeyOf(token) {
   return createHash("sha256").update(String(token)).digest("hex").slice(0, 24)
 }
 
-function readRefreshCache(path) {
+function readRefreshCache(path, inputCred = null) {
   try {
     const j = JSON.parse(readFileSync(path, "utf8"))
-if (!j?.cred?.security_token) return null
+    const c = j?.cred
+    if (!c?.security_token) return null
     if (Date.now() - Number(j.at ?? 0) > REFRESH_CACHE_MS) return null
-    return j.cred
+    const exp = Date.parse(String(c.expires_at ?? ""))
+    if (Number.isFinite(exp) && exp <= Date.now()) return null
+    if (inputCred && c.security_token === inputCred.security_token && c.refresh_token === inputCred.refresh_token) return null
+    return c
   } catch {
     return null
   }
@@ -226,41 +267,148 @@ function stableKeyOf(cred) {
   return String(cred?.session_id || accountIdentityOf(cred).id || cred?.access_key_id || "")
 }
 
+function writeNewerPointer(path, cred) {
+  const prev = readJsonSafe(path)?.cred
+  const prevExp = Date.parse(String(prev?.expires_at ?? ""))
+  const nextExp = Date.parse(String(cred?.expires_at ?? ""))
+  if (prev && Number.isFinite(prevExp) && (!Number.isFinite(nextExp) || nextExp < prevExp)) return
+  const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+  writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
+  renameSync(tmp, path)
+}
+
 function writeRefreshCache(path, cred) {
   try {
     mkdirSync(dirname(path), { recursive: true })
-    const tmp = `${path}.tmp-${process.pid}`
+    const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
     writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
     renameSync(tmp, path)
-    // 另写一份「该账号当前最新凭据」指针（按稳定键）：
-    // 拿着旧 refresh_token 的滞后实例即使过了结果缓存 TTL，也能靠它拿到新凭据，
-    // 而不是去烧一枚已被用过的 token 然后被判死。
     const stable = stableKeyOf(cred)
     if (stable) {
       const cur = join(dirname(path), `codearts-current-${refreshKeyOf(stable)}.json`)
-      const tmp2 = `${cur}.tmp-${process.pid}`
-      writeFileSync(tmp2, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
-      renameSync(tmp2, cur)
+      writeNewerPointer(cur, cred)
     }
   } catch {
     // 缓存写不进去只是少一次复用，不影响刷新本身
   }
+  // 真正耐用的救援账本落在配置目录：cache 被清/换机/宿主升级时仍能救回轮换出的 token。
+  const stable = stableKeyOf(cred)
+  if (stable) {
+    const durable = join(durableDirOf(), `codearts-credential-${refreshKeyOf(stable)}.json`)
+    const prev = readJsonSafe(durable)?.cred
+    const prevExp = Date.parse(String(prev?.expires_at ?? ""))
+    const nextExp = Date.parse(String(cred?.expires_at ?? ""))
+    if (!prev || (Number.isFinite(nextExp) && (!Number.isFinite(prevExp) || nextExp >= prevExp))) {
+      writeJsonAtomic(durable, { at: Date.now(), cred })
+    }
+  }
 }
 
-/** 滞后实例救援：旧 token 被判死时，看看同账号是否已有别人刷出的新凭据。 */
-function rescueCurrent(cred) {
+/** magpie 账号记录（含 .bak 备份）→ 我们的凭据对象，兼容 oauth.access 与 api.key。 */
+function credentialFromAuthRecord(record) {
+  const access = typeof record?.access === "string" ? record.access.trim() : ""
+  if (access) {
+    const direct = credentialOf({ type: "oauth", access })
+    if (direct) return direct
+  }
+  const key = typeof record?.key === "string" ? record.key.trim() : ""
+  if (!key) return null
   try {
-    const stable = stableKeyOf(cred)
-    if (!stable) return null
-    const cur = join(cacheDirOf(), `codearts-current-${refreshKeyOf(stable)}.json`)
-    const j = JSON.parse(readFileSync(cur, "utf8"))
-    const c = j?.cred
-    if (!c?.security_token || c.security_token === cred.security_token) return null
-    const exp = Date.parse(String(c.expires_at ?? ""))
-    if (Number.isFinite(exp) && exp <= Date.now()) return null
-    return c
+    const parsed = JSON.parse(key)
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.access === "string") return credentialOf({ type: "oauth", access: parsed.access })
+      return credentialOf({ type: "oauth", access: JSON.stringify(parsed) })
+    }
   } catch {
-    return null
+    // 不是 JSON 凭据
+  }
+  return null
+}
+
+function authStateFiles() {
+  const dir = durableDirOf()
+  const files = [join(dir, "plugin-auth.json")]
+  try {
+    for (const name of readdirSync(dir)) {
+      if (/^plugin-auth\.json\.bak/i.test(name)) files.push(join(dir, name))
+    }
+  } catch {
+    // 目录不存在
+  }
+  return files
+}
+
+function validRescue(c, cred) {
+  if (!c?.security_token || c.security_token === cred.security_token) return false
+  const exp = Date.parse(String(c.expires_at ?? ""))
+  return Number.isFinite(exp) && exp > Date.now() + 10_000
+}
+
+function newerOf(a, b) {
+  if (!a) return b
+  if (!b) return a
+  return Date.parse(String(b.expires_at ?? "")) > Date.parse(String(a.expires_at ?? "")) ? b : a
+}
+
+/** 滞后实例救援：旧 token 被判死时，从耐用账本 / 缓存 / 账号库（含备份）找同账号最新凭据。 */
+function rescueCurrent(cred) {
+  const stable = stableKeyOf(cred)
+  if (!stable) return null
+  const key = refreshKeyOf(stable)
+  let best = null
+  const consider = (c) => {
+    if (c && stableKeyOf(c) === stable && validRescue(c, cred)) best = newerOf(best, c)
+  }
+  consider(readJsonSafe(join(durableDirOf(), `codearts-credential-${key}.json`))?.cred)
+  consider(readJsonSafe(join(cacheDirOf(), `codearts-current-${key}.json`))?.cred)
+  for (const file of authStateFiles()) {
+    const j = readJsonSafe(file)
+    if (!j || typeof j !== "object") continue
+    for (const [slot, record] of Object.entries(j)) {
+      if (slot !== "codearts" && !slot.startsWith("codearts#")) continue
+      consider(credentialFromAuthRecord(record))
+    }
+  }
+  return best
+}
+
+/** 开刷前读权威账号库：若磁盘上已是另一枚（更新的）refresh_token，绝不烧手上这枚旧 token。 */
+function authoritativeCredential(cred) {
+  const stable = stableKeyOf(cred)
+  if (!stable) return null
+  let best = null
+  for (const file of authStateFiles()) {
+    const j = readJsonSafe(file)
+    if (!j || typeof j !== "object") continue
+    for (const [slot, record] of Object.entries(j)) {
+      if (slot !== "codearts" && !slot.startsWith("codearts#")) continue
+      const c = credentialFromAuthRecord(record)
+      if (c && stableKeyOf(c) === stable && c.refresh_token && c.refresh_token !== cred.refresh_token && validRescue(c, cred)) {
+        best = newerOf(best, c)
+      }
+    }
+  }
+  return best
+}
+
+function deadPath(token) {
+  return join(durableDirOf(), `codearts-dead-${refreshKeyOf(token)}.json`)
+}
+
+function readDead(token) {
+  return readJsonSafe(deadPath(token))
+}
+
+function writeDead(token, error) {
+  const prev = readDead(token)
+  writeJsonAtomic(deadPath(token), { at: Date.now(), firstAt: prev?.firstAt ?? Date.now(), error: String(error ?? "").slice(0, 300) })
+}
+
+function clearDead(token) {
+  try {
+    unlinkSync(deadPath(token))
+  } catch {
+    // 本来就没有
   }
 }
 
@@ -276,10 +424,24 @@ function acquireLock(path, depth = 0) {
     return true
   } catch (e) {
     if (e?.code !== "EEXIST" || depth > 0) return false
-    // 上次进程刷到一半崩了：超过 20 秒没动就抢过来
+    // 上次进程刷到一半崩了：超过 20 秒没动就原子搬走（rename 而非 compare-then-unlink，
+    // 避免两个抢者都判陈旧后互相删掉对方新锁，导致双持锁并发烧同一枚一次性 token）。
     try {
       if (Date.now() - statSync(path).mtimeMs > REFRESH_LOCK_STALE_MS) {
-        unlinkSync(path)
+        const judged = readFileSync(path, "utf8")
+        const stale = `${path}.stale-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        renameSync(path, stale)
+        let moved = null
+        try {
+          moved = readFileSync(stale, "utf8")
+        } catch {
+          // 搬走后读不到，按已搬走处理
+        }
+        if (moved !== null && moved !== judged) {
+          // 我们读判陈旧与 rename 之间别人已写入新锁：原样放回，绝不抢
+          try { renameSync(stale, path) } catch { /* 新锁已就位 */ }
+          return false
+        }
         return acquireLock(path, depth + 1)
       }
     } catch {
@@ -297,6 +459,15 @@ function releaseLock(path) {
   }
 }
 
+/** 释放锁时读回比对 pid，避免误删别人新拿到的锁。 */
+function releaseOwnedLock(path, token) {
+  try {
+    if (readFileSync(path, "utf8") === token) unlinkSync(path)
+  } catch {
+    // 已经没了就算了
+  }
+}
+
 /**
  * 刷新一次凭据，并发安全。返回 `{cred, reused, skipped?}`。
  * - `skipped: true`：凭据还没到续期窗口，原样返回，**不打 STS、不烧一次性 token**；
@@ -309,6 +480,28 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
   if (!token) {
     throw Object.assign(new Error("CodeArts 凭据缺 refresh_token，请重新登录"), { signIn: "expired" })
   }
+  // 权威账号库里若已有同账号的新 token，直接复用，绝不烧手上这枚旧 token
+  const onDisk = authoritativeCredential(cred)
+  if (onDisk) {
+    clearDead(token)
+    return { cred: onDisk, reused: true }
+  }
+  // 死 token 的救援冷却：先尝试救援，救不到就不立刻把账号判死、也不反复打 STS
+  const dead = readDead(token)
+  const rescuedAtStart = rescueCurrent(cred)
+  if (rescuedAtStart) {
+    clearDead(token)
+    return { cred: rescuedAtStart, reused: true }
+  }
+  if (dead && Date.now() - Number(dead.firstAt ?? dead.at ?? 0) > DEAD_TOKEN_EXPIRE_AFTER_MS) {
+    throw Object.assign(new Error(`CodeArts 登录已失效，请重新登录：${dead.error ?? "invalid refresh token"}`), { signIn: "expired" })
+  }
+  if (dead && Date.now() - Number(dead.at ?? 0) < DEAD_TOKEN_COOLDOWN_MS) {
+    throw Object.assign(
+      new Error(`CodeArts refresh token 已失效（${dead.error ?? "used"}），救援冷却中；若未自动恢复请重新登录`),
+      { signIn: "kept", retryAfter: 30 },
+    )
+  }
   // 还没到续期窗口：原样返回，避免提前烧掉一次性 refresh_token
   const exp = Date.parse(String(cred?.expires_at ?? ""))
   if (!force && Number.isFinite(exp) && exp - Date.now() > REFRESH_SKIP_LEAD_MS) {
@@ -316,50 +509,66 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
   }
   const dir = cacheDirOf()
   const key = refreshKeyOf(token)
+  const accountKey = refreshKeyOf(stableKeyOf(cred) || token)
   const cachePath = join(dir, `codearts-refresh-${key}.json`)
-  const lockPath = join(dir, `codearts-refresh-${key}.lock`)
+  // 锁按账号而非 token：T0 与它换出的 T1 共享一把锁，杜绝跨代并发烧同一账号。
+  const lockPath = join(dir, `codearts-account-${accountKey}.lock`)
 
-  const hit = readRefreshCache(cachePath)
+  const hit = readRefreshCache(cachePath, cred)
   if (hit) return { cred: hit, reused: true }
 
   // 进程内单飞：同进程并发只打一次上游
-  if (inflight.has(key)) return inflight.get(key)
+  if (inflight.has(accountKey)) return inflight.get(accountKey)
   const task = (async () => {
     const deadline = Date.now() + waitMs
+    let lockToken = null
     for (;;) {
+      lockToken = String(process.pid)
       if (acquireLock(lockPath)) break
       if (Date.now() > deadline) {
         // 别人正在刷：不抢着再烧一次一次性 token，交给宿主下一轮
         throw Object.assign(new Error("CodeArts 续期正在其他实例进行，稍后重试"), { signIn: "kept" })
       }
       await sleep(200)
-      const shared = readRefreshCache(cachePath)
+      const shared = readRefreshCache(cachePath, cred)
       if (shared) return { cred: shared, reused: true }
     }
     try {
-      const again = readRefreshCache(cachePath)
+      const again = readRefreshCache(cachePath, cred)
       if (again) return { cred: again, reused: true }
       let next
       try {
+        const before = authoritativeCredential(cred)
+        if (before) return { cred: before, reused: true }
         next = await refreshCredential(cred, fetcher)
       } catch (e) {
-        // 旧 token 已被别人用过：救援同账号最新凭据，而不是把账号判死
+        // 旧 token 已被别人用过：先救援同账号最新凭据，再把死值记入冷却，
+        // 而不是立刻把账号判死（宿主一判 expired 就永久拒绝再续期）。
         if (e?.signIn === "expired" || isDeadRefreshToken(e?.message)) {
           const rescued = rescueCurrent(cred)
-          if (rescued) return { cred: rescued, reused: true }
+          if (rescued) {
+            clearDead(token)
+            return { cred: rescued, reused: true }
+          }
+          writeDead(token, e?.message ?? e)
+          throw Object.assign(
+            new Error(`CodeArts refresh token 已被使用，等待救援或重新登录：${e?.message ?? e}`),
+            { signIn: "kept", retryAfter: 30 },
+          )
         }
         throw e
       }
+      clearDead(token)
       writeRefreshCache(cachePath, next)
       return { cred: next, reused: false }
     } finally {
-      releaseLock(lockPath)
+      releaseOwnedLock(lockPath, lockToken)
     }
   })()
-  inflight.set(key, task)
+  inflight.set(accountKey, task)
   try {
     return await task
   } finally {
-    inflight.delete(key)
+    inflight.delete(accountKey)
   }
 }

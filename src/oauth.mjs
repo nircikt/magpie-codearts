@@ -54,7 +54,12 @@ function writeJsonAtomic(path, value) {
 /** 把一次成功的 OAuth 凭据直接写进 magpie 账号槽（不依赖 magpie 调 callback）。
  *  magpie GUI 登录流程中插件实例会被重建，callback 可能永远不被调用；
  *  回调服务器拿到 token 后自己落盘，才是可靠的写入路径。 */
-export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, providerId = "codearts") {
+function randomSessionSeed() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, providerId = "codearts", keepSessionId) {
   const authPath = join(configDir(), "plugin-auth.json")
   const c = token?.credentials
   if (!c?.access_key_id || !c?.secret_access_key) return null
@@ -87,7 +92,9 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
   const key = same ? providerId : `${providerId}#${c.access_key_id.slice(-8)}`
   auth[key] = {
     type: "oauth",
-    access: JSON.stringify(cred),
+    // session_id 必须和 pending / callback 用同一枚：否则同一登录写出两个稳定键，
+    // 后续按 session 救援与 x-ot-session-id 都会漂移。
+    access: JSON.stringify({ ...cred, session_id: keepSessionId || old.session_id || cred.session_id }),
     refresh: String(cred.refresh_token ?? ""),
     expires: Date.parse(c.expiration) || Date.now() + 3600_000,
     accountId: c.access_key_id.slice(0, 16),
@@ -100,14 +107,16 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
 /** 回调拿到的凭据落盘：magpie 登录时插件实例会重建，内存 promise 不可靠。 */
 export function writePendingOAuth(token, keyPair, codeVerifier, port) {
   try {
+    const sessionId = randomSessionSeed()
     writeFileSync(PENDING_FILE(), JSON.stringify({
       token,
       privateKeyJwk: keyPair.privateKeyJwk,
       codeVerifier,
       port,
+      sessionId,
       at: Date.now(),
     }), { mode: 0o600 })
-    persistOAuthCredential(token, codeVerifier, keyPair.privateKeyJwk, "codearts")
+    persistOAuthCredential(token, codeVerifier, keyPair.privateKeyJwk, "codearts", sessionId)
   } catch {
     // 写失败不影响正常流程（内存 promise 仍在）
   }

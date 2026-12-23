@@ -361,7 +361,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                   let cred
                   if (pending) {
                     const kp = keyPairFromStoredJwk(pending.privateKeyJwk)
-                    cred = credentialFromTokenResponse(pending.token, pending.codeVerifier, kp)
+                    cred = credentialFromTokenResponse(pending.token, pending.codeVerifier, kp, pending.sessionId)
                     clearPendingOAuth()
                   } else {
                     const outcome = await (flow.result ?? flow.done)
@@ -520,7 +520,12 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                   // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）；
                   // 救援复用（reused）但凭据确实换了也要写回，否则记录停留在旧 token 上反复 401
                   if (!reused || next.security_token !== cred.security_token) {
-                    await persistCredential(client, { ...auth, ...recordOf(carryMaasFields(auth, next)), ...(auth.name ? { name: auth.name } : {}) }, PROVIDER)
+                    // 写回前重新读宿主最新记录：auth.refresh 可能已提交更新的代际，
+                    // 用请求开头的旧 auth 快照整条覆盖会把新 token 倒退回去。
+                    const latest = (await getAuth()) ?? auth
+                    if (latest?.refresh === auth.refresh || latest?.access === auth.access) {
+                      await persistCredential(client, { ...latest, ...recordOf(carryMaasFields(latest, next)), ...(latest.name ? { name: latest.name } : {}) }, PROVIDER)
+                    }
                   }
                   cred = next
                   clearUsageCache()
