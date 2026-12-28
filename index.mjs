@@ -16,6 +16,8 @@ import { beijingDay } from "./src/util.mjs"
 import { readBuiltinModels } from "./src/api.mjs"
 import { reshapeChatBody, sendChat, upstreamModelId } from "./src/chat.mjs"
 import { staticModels, toModelEntry, CATALOG } from "./src/models.mjs"
+import { MULTIMODAL_MODEL_IDS } from "./src/internal.mjs"
+import { ideStatePath, readIdeCredential, desktopStorePath, readDesktopCredential, readerFor } from "./src/localsignin.mjs"
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, dirname } from "node:path"
@@ -56,6 +58,21 @@ function mdOf(ms) {
   const d = new Date(Number(ms))
   if (!Number.isFinite(d.getTime())) return ""
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+/** 从请求 init/req 的 Headers（或对象/数组）里读一个头，统一判 `=1`。 */
+function headerHas(...sources) {
+  for (const src of sources) {
+    if (!src) continue
+    let h
+    try {
+      h = src instanceof Headers ? src : new Headers(src)
+    } catch {
+      continue
+    }
+    if (String(h.get("x-magpie-fallback") ?? "").trim() === "1") return true
+  }
+  return false
 }
 
 // 合并卡片：OfficeAce 的 MaaS 凭据从 codearts 账号记录里读；
@@ -261,13 +278,20 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
           merged = oaModelsInto({})
           for (const m of live) {
             const known = CATALOG.find((c) => c.id === m.id)
-            merged[m.id] = toModelEntry({
+            const entry = toModelEntry({
               id: m.id,
               name: known?.name ?? m.name ?? m.id,
-              context: known?.context ?? 131_072,
-              output: known?.output ?? 65_536,
+              context: known?.context ?? m.context ?? 131_072,
+              output: known?.output ?? m.output ?? 65_536,
               free: known?.free,
+              // 官网 builtin 的 supports_images 是内部多模态通道的真实依据；
+              // 静态 MULTIMODAL_MODEL_IDS 做兜底。
+              multimodal: m.supportsImages === true || MULTIMODAL_MODEL_IDS.has(upstreamModelId(m.id)),
             })
+            entry.ratio = m.ratio || undefined
+            if (m.offPeakRatio) entry.offPeakRatio = m.offPeakRatio
+            if (m.channelSource) entry.channelSource = m.channelSource
+            merged[m.id] = entry
           }
         } else {
           merged = oaModelsInto(staticModels())
@@ -327,7 +351,19 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
         if (!cred) throw Object.assign(new Error("CodeArts 未登录"), { signIn: "expired" })
         let next
         try {
+          // 本机登录通道没有（也不能花）refresh token：到期后重读 IDE/Desktop 自己的文件，
+          // 拿到它们已自动续好的临时凭据，而不是判账号退出。
+          if (!cred.refresh_token && (cred.source === "ide" || cred.source === "desktop")) {
+            const read = cred.source === "ide"
+              ? await readIdeCredential(ideStatePath(process.platform, process.env, homedir()))
+              : await readDesktopCredential(desktopStorePath(process.env, process.platform))
+            if (!read.cred || expiresMsOf(read.cred) <= Date.now()) {
+              return { signIn: "kept", error: `本机 ${cred.source} 登录尚未续期，请打开对应客户端后重试` }
+            }
+            next = { ...read.cred, refresh_token: "", source: cred.source }
+          } else {
           ;({ cred: next } = await refreshOnce(cred, { fetcher: hostFetch }))
+          }
         } catch (e) {
           // 真死（invalid_grant/缺 refresh_token）才判退出；网络抖动/限流/别人正在刷
           // 一律 kept，让宿主下一轮再试，别把好好账号标「已退出登录」。
@@ -360,17 +396,31 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               method: "auto",
               async callback() {
                 try {
-                  const pending = readPendingOAuth()
-                  let cred
-                  if (pending) {
-                    const kp = keyPairFromStoredJwk(pending.privateKeyJwk)
-                    cred = credentialFromTokenResponse(pending.token, pending.codeVerifier, kp, pending.sessionId)
-                    clearPendingOAuth()
-                  } else {
-                    const outcome = await (flow.result ?? flow.done)
-                    const { token, keyPair, codeVerifier } = outcome
-                    cred = credentialFromTokenResponse(token, codeVerifier, keyPair)
+                  const done = flow?.result ?? flow?.done
+                  let pending = readPendingOAuth()
+                  let outcome
+                  if (done) {
+                    // 先等回调服务器落盘（writePendingOAuth 在 settle.resolve 之前），再读 pending，
+                    // 避免「callback 先于 pending 写盘」导致另起一枚 session_id。
+                    outcome = await done
+                    const fresh = readPendingOAuth()
+                    if (fresh?.token?.credentials?.access_key_id === outcome.token?.credentials?.access_key_id &&
+                        fresh?.token?.refresh_token === outcome.token?.refresh_token) pending = fresh
+                  } else if (!pending) {
+                    throw new Error("CodeArts 登录未完成")
                   }
+                  const { token, keyPair, codeVerifier } = outcome ?? {
+                    token: pending.token,
+                    keyPair: keyPairFromStoredJwk(pending.privateKeyJwk),
+                    codeVerifier: pending.codeVerifier,
+                  }
+                  const samePending =
+                    pending?.token?.credentials?.access_key_id === token?.credentials?.access_key_id &&
+                    pending?.token?.refresh_token === token?.refresh_token
+                  const cred = credentialFromTokenResponse(
+                    token, codeVerifier, keyPair, samePending ? pending.sessionId : undefined,
+                  )
+                  if (samePending) clearPendingOAuth()
                   const identity = accountIdentityOf(cred)
                   clearUsageCache()
                   return {
@@ -383,6 +433,74 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                   }
                 } catch (e) {
                   return { type: "failed", error: `CodeArts 登录未完成：${e?.message ?? e}` }
+                }
+              },
+            }
+          },
+        },
+        // 内部通道：直接读本机 CodeArts Agent IDE 的登录态（只读，不写原文件、不花 refresh token）
+        {
+          type: "oauth",
+          label: "复用本机 CodeArts Agent 登录",
+          async authorize() {
+            return {
+              url: "",
+              instructions: "只读本机 CodeArts Agent 的登录态；保持 IDE 登录，凭据续期由 IDE 自己完成。",
+              method: "auto",
+              async callback() {
+                try {
+                  const read = await readIdeCredential(ideStatePath(process.platform, process.env, homedir()))
+                  if (!read.cred) return { type: "failed", error: read.reason }
+                  const cred = { ...read.cred, refresh_token: "", source: "ide" }
+                  if (expiresMsOf(cred) <= Date.now()) {
+                    return { type: "failed", error: "本机 CodeArts Agent 登录已过期，请打开 IDE 让它自动续期后重试" }
+                  }
+                  const identity = accountIdentityOf(cred)
+                  clearUsageCache()
+                  return {
+                    type: "success",
+                    refresh: "",
+                    access: JSON.stringify(cred),
+                    expires: expiresMsOf(cred) || Date.now() + 3600_000,
+                    accountId: identity.id || undefined,
+                    ...(identity.id ? { uid: identity.id } : {}),
+                  }
+                } catch (e) {
+                  return { type: "failed", error: `读取本机 CodeArts Agent 登录态失败：${e?.message ?? e}` }
+                }
+              },
+            }
+          },
+        },
+        // 内部通道：读 CodeArts Desktop 的 Electron safeStorage（Windows DPAPI，只读）
+        {
+          type: "oauth",
+          label: "复用本机 CodeArts Desktop 登录",
+          async authorize() {
+            return {
+              url: "",
+              instructions: "只读本机 CodeArts Desktop 的登录态（Windows DPAPI），不消费其 refresh token；保持 Desktop 登录即可续期。",
+              method: "auto",
+              async callback() {
+                try {
+                  const read = await readDesktopCredential(desktopStorePath(process.env, process.platform))
+                  if (!read.cred) return { type: "failed", error: read.reason }
+                  const cred = { ...read.cred, refresh_token: "", source: "desktop" }
+                  if (expiresMsOf(cred) <= Date.now()) {
+                    return { type: "failed", error: "本机 CodeArts Desktop 登录已过期，请打开 Desktop 让它自动续期后重试" }
+                  }
+                  const identity = accountIdentityOf(cred)
+                  clearUsageCache()
+                  return {
+                    type: "success",
+                    refresh: "",
+                    access: JSON.stringify(cred),
+                    expires: expiresMsOf(cred) || Date.now() + 3600_000,
+                    accountId: identity.id || undefined,
+                    ...(identity.id ? { uid: identity.id } : {}),
+                  }
+                } catch (e) {
+                  return { type: "failed", error: `读取本机 CodeArts Desktop 登录态失败：${e?.message ?? e}` }
                 }
               },
             }
@@ -502,6 +620,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                 fetcher: hostFetch,
                 log,
                 signal: init?.signal ?? req?.signal,
+                // 宿主还有别的候选时（x-magpie-fallback: 1）：排队请求立即退出队列回 503 + Retry-After。
+                fallback: headerHas(init?.headers, req?.headers, "x-magpie-fallback"),
               })
             }
 

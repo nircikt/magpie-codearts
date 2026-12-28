@@ -2,6 +2,16 @@
 import { utf8, randomHex, sleep } from "./util.mjs"
 import { signRequestHuawei } from "./sign.mjs"
 import { CHAT_API_BASE } from "./api.mjs"
+import {
+  CHAT_USER_AGENT,
+  GATEWAY_REFUSED_RE,
+  SESSION_LIMIT_RE,
+  TRACE_QUEUE_URL,
+  fallbackRequested,
+  hostGuardError,
+  queueInfoOf,
+  sessionRetryDelayMs,
+} from "./internal.mjs"
 
 export const MAX_OUTPUT_TOKENS = 65_536
 // 签名请求体上限：>12MB 时 APIG 先收完全部数据再回 401 `body too large`（看着像签名错），
@@ -12,8 +22,8 @@ const NO_THINKING = new Set(["none", "off", "disabled"])
 // 网关按 x-ot-session-id 区分会话：不带这个头的请求 = 独立会话（只占约 1 分钟），
 // 一分钟内三次就占满账号的 3 个槽 —— 必须每账号一个稳定值。
 const SESSION_HEADER = "x-ot-session-id"
-// 华为 WAF 对 `magpie/…`/`opencode/…` UA 回 403 TM.00000001；用官方 Agent 的 UA。
-const CHAT_UA = "ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4"
+// 华为 WAF 对 `magpie/…`/`opencode/…` UA 回 403 TM.00000001；用官方 Agent 的 UA（internal.mjs 常量）。
+const CHAT_UA = CHAT_USER_AGENT
 
 /**
  * 首帧看门狗（2026-12-08 实测定档）：上游出错时不会给 HTTP 错误码，而是先回
@@ -34,6 +44,16 @@ export const IDLE_STREAM_MS = (() => {
 
 /** 连接阶段超时：只保「等响应头」，响应头一到就清掉（���能连长流一起掐）。 */
 export const CONNECT_TIMEOUT_MS = 30_000
+
+/** 签名返回的 Map → 可发送的 Headers（去掉 host，补会话头）。 */
+function signHeaders(signed, sessionId) {
+  const headers = new Headers()
+  signed.forEach((v, k) => {
+    if (k !== "host") headers.set(k, v)
+  })
+  if (sessionId) headers.set(SESSION_HEADER, sessionId)
+  return headers
+}
 
 /** `codearts/xxx` → `xxx`（上游只认裸 id）。 */
 export function upstreamModelId(model) {
@@ -316,10 +336,16 @@ export function isNotPublishedError(err) {
   return /APIG\.0101|does not exist|not been published/i.test(`${err?.code ?? ""} ${err?.message ?? ""}`)
 }
 
+/** 文本模型收到图片：上游只认 multimodalModels 声明的模型（内部通道模型表）。 */
+export function isNotMultimodalError(err) {
+  return /InferHub\.001001020\.406|not multimodal/i.test(`${err?.code ?? ""} ${err?.message ?? ""}`)
+}
+
 /** 厂商错误 → HTTP 状态（403 让宿主别在同一账号上反复重试）。 */
 export function statusForVendorError(err) {
   if (isPermissionError(err)) return 403
   if (isNotPublishedError(err)) return 502
+  if (isNotMultimodalError(err)) return 400
   return 502
 }
 
@@ -655,15 +681,19 @@ export async function sendChat({
   names = null,
   log,
   signal,
+  fallback = false,
+  queueBudgetMs = 300_000,
 }) {
   // 只序列化一次：签名与发送必须是同一串字节，否则 x-sdk-content-sha256 对不上
   const buildPayload = (b) => utf8(JSON.stringify(b))
 
   // 会话占满（TM.00001041）是瞬态：厂商限 3 个并发会话，等它空出来再发。
-  const SESSION_BUSY = /TM\.00001041|并发会话数已达上限/
-
   /** 签名并发送一次（含会话占用重试）。返回 {res, text?}。 */
   const dispatch = async (chatBody) => {
+    // 凭据只签本站允许的主机（snap-access / opengw；国际站凭据只签国际主机），
+    // 在凭据发出前就拒绝，不跟随重定向（发往其他地址会被平台拒绝并泄露凭据风险）。
+    const guard = hostGuardError(url, cred?.station === "international" ? "international" : "mainland")
+    if (guard) throw guard
     const payload = buildPayload(chatBody)
     // >12MB 时 APIG 会等收完全部数据才回 401 `body too large`（伪装成签名错），
     // 本地先拦成 413，别让调用方白等 30 秒。
@@ -709,11 +739,45 @@ export async function sendChat({
       }
       if (res.ok || attempt >= 5) break
       const text = await res.clone().text().catch(() => "")
-      if (!SESSION_BUSY.test(text)) break
-      await sleep(Math.min(15_000, retryBaseMs * 2 ** attempt))
+      if (!SESSION_LIMIT_RE.test(text)) break
+      await sleep(Math.min(15_000, sessionRetryDelayMs(attempt)))
     }
     if (res.ok) return { res }
     return { res, text: await res.text().catch(() => ""), retryAfter: res.headers.get("retry-after") }
+  }
+
+  /** 在网关队列里等到被 promoted（官方客户端行为），退出前 DELETE 掉排队记录。 */
+  const waitInQueue = async (info) => {
+    const deadline = Date.now() + queueBudgetMs
+    let after = info.retryAfter
+    const leave = async () => {
+      try {
+        const s = await signRequestHuawei(cred.access_key_id, cred.secret_access_key, cred.security_token, "DELETE", TRACE_QUEUE_URL(info.traceId), new Uint8Array(), { Agent_Type: "PromptCenter", "X-Language": "zh-cn" })
+        await fetcher(TRACE_QUEUE_URL(info.traceId), { method: "DELETE", headers: signHeaders(s, sessionId), signal: AbortSignal.timeout(20_000), redirect: "error" })
+      } catch { /* 退出失败不阻塞主流程 */ }
+    }
+    for (;;) {
+      if (Date.now() + after * 1000 > deadline) {
+        await leave()
+        return "gone"
+      }
+      await sleep(after * 1000, signal)
+      let body = null
+      try {
+        const s = await signRequestHuawei(cred.access_key_id, cred.secret_access_key, cred.security_token, "GET", TRACE_QUEUE_URL(info.traceId), new Uint8Array(), { Agent_Type: "PromptCenter", "X-Language": "zh-cn" })
+        const r = await fetcher(TRACE_QUEUE_URL(info.traceId), { method: "GET", headers: signHeaders(s, sessionId), signal: AbortSignal.timeout(Math.min(30_000, deadline - Date.now())), redirect: "error" })
+        const t = await r.text().catch(() => "")
+        try { body = t ? JSON.parse(t) : null } catch { body = null }
+        if (!r.ok && !body?.status) throw new Error(`HTTP ${r.status}`)
+      } catch (e) {
+        if (signal?.aborted) { await leave(); throw e }
+        continue
+      }
+      const status = String(body?.status ?? "queued")
+      if (status === "promoted") return "promoted"
+      if (status === "not_found" || status === "error") return "gone"
+      after = Number(body?.retry_after) || after
+    }
   }
 
   // 模型不接受某个参数时（thinking / tool_stream / reasoning_effort / stream_options）上游回 400，
@@ -728,6 +792,29 @@ export async function sendChat({
   for (let pass = 0; ; pass++) {
     outcome = await dispatch(chatBody)
     if (outcome.res.ok || pass >= 2) break
+    // 网关排队（429 + queue-status: queued）：有后备候选就立即退出队列回 503 + Retry-After，
+    // 让宿主改问下一个账号/成员；没有后备就按官方客户端方式在队列里等 promoted。
+    const queued = queueInfoOf(outcome.res.headers)
+    if (queued && !fallback) {
+      const waited = await waitInQueue(queued)
+      if (waited === "promoted") continue
+      if (waited === "gone") {
+        throw Object.assign(new Error(`CodeArts 排队已失效（trace ${queued.traceId}），请稍后重试`), {
+          status: 503,
+          signIn: "kept",
+          retryAfter: queued.retryAfter,
+          diag: { kind: "queue_gone", vendorCode: "queue-status: queued" },
+        })
+      }
+    }
+    if (queued && fallback) {
+      throw Object.assign(new Error(`CodeArts 已进入网关队列（trace ${queued.traceId}）；有后备候选，请 ${queued.retryAfter}s 后重试`), {
+        status: 503,
+        signIn: "kept",
+        retryAfter: queued.retryAfter,
+        diag: { kind: "queue_skipped", vendorCode: "queue-status: queued" },
+      })
+    }
     const drop = paramToDrop(outcome.text, chatBody)
     if (!drop) break
     if (log) log("info", `CodeArts ${model} 上游不接受 ${drop.join("/")}，去掉后重发`)

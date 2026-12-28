@@ -143,14 +143,30 @@ export function parseVendorDate(value) {
 /** 模型内置目录（账号自己的），解析失败给 null。 */
 export async function readBuiltinModels(cred, fetcher = globalThis.fetch) {
   try {
-const r = await signedRequest(cred, "GET", MODEL_BUILTIN_URL, undefined, { extraHeaders: { "content-type": "application/json" }, fetcher })
+    // 官网实测 200 形状是 `{count, builtinModels:[…]}`（Agent-Type: PromptCenter）；
+    // 旧版只读 `models`/`data.models`，导致 live 目录永远为空、9 个内部模型全被静态表盖掉。
+    const r = await signedRequest(cred, "GET", MODEL_BUILTIN_URL, undefined, { extraHeaders: { "content-type": "application/json" }, fetcher })
     if (!r.ok || !r.json) return null
-    const rows = Array.isArray(r.json.models) ? r.json.models : Array.isArray(r.json.data?.models) ? r.json.data.models : []
+    const rows = Array.isArray(r.json.builtinModels)
+      ? r.json.builtinModels
+      : Array.isArray(r.json.models)
+        ? r.json.models
+        : Array.isArray(r.json.data?.models)
+          ? r.json.data.models
+          : []
     if (!rows.length) return null
     return rows
       .map((m) => ({
         id: String(m?.modelId ?? m?.model_id ?? m?.id ?? "").trim(),
         name: String(m?.modelName ?? m?.name ?? "").trim(),
+        context: Number(m?.context_window ?? m?.contextWindow) || 0,
+        output: Number(m?.max_tokens ?? m?.maxTokens) || 0,
+        supportsImages: m?.supports_images === true || m?.supportsImages === true,
+        channelSource: String(m?.channel_source ?? m?.channelSource ?? ""),
+        provider: String(m?.provider ?? ""),
+        ratio: String(m?.credit?.[0]?.ratio_display ?? m?.credit?.[0]?.ratio ?? ""),
+        offPeakRatio: String(m?.credit?.[1]?.ratio_display ?? ""),
+        enabled: m?.enable !== false && m?.display_enabled !== false,
       }))
       .filter((m) => m.id)
   } catch {

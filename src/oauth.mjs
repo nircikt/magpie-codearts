@@ -7,7 +7,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { randomHex } from "./util.mjs"
 import { generatePkcePair, generateDpopKeyPair } from "./crypto.mjs"
-import { exchangeAuthorizationCode, CLIENT_ID, REDIRECT_PATH } from "./auth.mjs"
+import { accountIdentityOf, exchangeAuthorizationCode, CLIENT_ID, REDIRECT_PATH } from "./auth.mjs"
 
 export const STATIONS = {
   mainland: { id: "mainland", portal: "https://codearts.huaweicloud.com/portal", locale: "zh-cn" },
@@ -90,6 +90,11 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
   }
   const same = old.access_key_id === c.access_key_id
   const key = same ? providerId : `${providerId}#${c.access_key_id.slice(-8)}`
+  // 账号身份必须与 index.mjs 登录回调同源：宿主按 accountIdentityOf 的 IAM principal_urn
+  // 区分账号。这里若写 access_key_id 前缀，同一次登录会写出两个不同 user 的槽位
+  // （插件直写一份、宿主回调一份），GUI 就冒出两个余额相同的账号。
+  const identity = accountIdentityOf(cred)
+  const canonicalId = identity.id || c.access_key_id.slice(0, 16)
   auth[key] = {
     type: "oauth",
     // session_id 必须和 pending / callback 用同一枚：否则同一登录写出两个稳定键，
@@ -97,8 +102,8 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
     access: JSON.stringify({ ...cred, session_id: keepSessionId || old.session_id || cred.session_id }),
     refresh: String(cred.refresh_token ?? ""),
     expires: Date.parse(c.expiration) || Date.now() + 3600_000,
-    accountId: c.access_key_id.slice(0, 16),
-    uid: c.access_key_id.slice(0, 16),
+    accountId: canonicalId,
+    uid: canonicalId,
   }
   writeJsonAtomic(authPath, auth)
   return key
@@ -108,14 +113,16 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
 export function writePendingOAuth(token, keyPair, codeVerifier, port) {
   try {
     const sessionId = randomSessionSeed()
-    writeFileSync(PENDING_FILE(), JSON.stringify({
+    // 原子写：回调可能在本函数写文件期间读 pending，非原子写会读到空/半截 JSON，
+    // 于是 callback 退回 flow.done 生成另一枚 session_id，和直写账号库分叉。
+    writeJsonAtomic(PENDING_FILE(), {
       token,
       privateKeyJwk: keyPair.privateKeyJwk,
       codeVerifier,
       port,
       sessionId,
       at: Date.now(),
-    }), { mode: 0o600 })
+    })
     persistOAuthCredential(token, codeVerifier, keyPair.privateKeyJwk, "codearts", sessionId)
   } catch {
     // 写失败不影响正常流程（内存 promise 仍在）

@@ -1,5 +1,41 @@
 # 更新记录
 
+## 0.3.16 — 2026-12-28
+
+**修复「新登录一个 CodeArts 账号，GUI 冒出两个账号」。**
+
+- 根因：`src/oauth.mjs` 的 `persistOAuthCredential` 用 `access_key_id.slice(0,16)` 当 `accountId/uid`，
+  而 `index.mjs` 登录回调用 `accountIdentityOf()` 解析 refresh_token 里的 IAM `principal_urn`。
+  一次浏览器登录被写进 `plugin-auth.json` 两次（回调服务器直写一份 AK 前缀身份、宿主回调再写一份 IAM 身份），
+  且 `writePendingOAuth` 非原子写与 callback 抢跑还会生成两枚不同 `session_id`。
+- 修复：直写账号身份与回调统一走 `accountIdentityOf()`（无 profile 才回退 AK 前缀）；
+  `writePendingOAuth` 改原子写；callback 先等 `flow.done` 再读匹配的 pending，
+  只取同一枚 `session_id`，并清掉已消费的 pending。
+- 新增 `tests/duplicate-account.test.mjs` 3 条回归；全量 **146/146 通过**，check 58 assertions OK。
+
+## 0.3.15 — 2026-12-24
+
+**官网内部通道与风控闸门收口，修复「显示要重新登录」后的内部模型/内部接口不可用。**
+
+- 单一真源 `src/internal.mjs`：9 个官网内置模型（含 5 个多模态）、倍率白名单与 3 个必 404 id、
+  风险网关错误码/会话退避/排队预算常量、国内 `snap-access.cn-north-4` + 国际 `ap-southeast-1`
+  白名单、`SDK-HMAC-SHA256` / `X-Sdk-Date` / `Agent-Type` / `x-snap-traceid` / `maas_type` 等签名头。
+- `src/api.mjs` `readBuiltinModels` 读官网 `/v1/builtin-models`（带 `supports_images`、`ratio`），
+  `src/chat.mjs` 走内部通道、主机守卫（拒绝非白名单主机）、429 排队（`queue-status` + `retry-after`）
+  与 `TM.00001041` 会话限流退避、多模态 406 归一为 400 且不再误判登录失效。
+- `src/models.mjs` / `index.mjs` 动态目录合并 9 个内部模型与 OfficeAce 可计费模型（共 18 个），
+  多模态标记来自官网 `supports_images`；`src/officeace.mjs` 用 `/v1/model-token-rates` 白名单与
+  倍率名过滤，读不到时保留上一份好表或退化为静态集，绝不返回空目录。
+- `src/localsignin.mjs` 提供只读本机登录通道（IDE `state.vscdb` 副本读取 + Desktop DPAPI/AES-GCM），
+  `index.mjs` 增加两个登录方法并在到期时重读本机登录态，不消费 Desktop refresh token。
+- 全量测试 **143/143 通过**，`scripts/check.mjs` 58 assertions OK；活体验证 `magpie provider models codearts`
+  18 个模型、`magpie provider test codearts` 1059ms 通过。
+- 真机补充验收：`/v1/builtin-models` 实测 9 条（5 条 `supports_images=true`）；
+  `kimi-k3.1-pro` 2337ms、`deepseek-v4.1-flash-1017` 825ms（稳定 `x-ot-session-id`）均 HTTP 200 且正文正确；
+  OfficeAce `/v1/model-token-rates` + `/v2/models` 实测 9 条可计费模型、`/v1/claw/client-subscription`
+  内部接口实测可调用；OfficeAce MaaS 对话因该账号 AppKey 被网关拒 `APIG.1009`（`X-Magpie-Sign-In: kept`），
+  属上游接入态，非插件登录失效。
+
 ## 0.3.14 — 2026-12-24
 
 `auth.refresh` 对一次性 refresh_token 已用尽（`CODEARTS_DEAD_TOKEN`）**抛出 `signIn:"kept"`**

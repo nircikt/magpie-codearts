@@ -1,4 +1,6 @@
 // src/models.mjs —— CodeArts 模型表（静态目录 + 上下文窗口 + 免费额度标记）
+import { MULTIMODAL_MODEL_IDS, upstreamModelId } from "./internal.mjs"
+
 export const CATALOG = [
   { id: "GLM-5.2", name: "GLM-5.2", context: 202_752, output: 65_536 },
   { id: "GLM-5.1", name: "GLM-5.1", context: 202_752, output: 65_536 },
@@ -8,6 +10,10 @@ export const CATALOG = [
   { id: "deepseek-v4-flash-0731", name: "DeepSeek V4 Flash", context: 1_048_576, output: 65_536, free: true },
   { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro", context: 1_048_576, output: 65_536, free: true },
   { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", context: 1_048_576, output: 65_536, free: true },
+  // 带日期的 id 是另一个模型（错峰倍率不同），且属官方内核声明的多模态内部通道。
+  { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", context: 1_048_576, output: 65_536, free: true },
+  { id: "kimi-k3", name: "Kimi K3", context: 1_000_000, output: 128_000 },
+  { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", context: 1_000_000, output: 128_000 },
 ]
 
 export const FREE_MODELS = new Set(CATALOG.filter((m) => m.free).map((m) => m.id))
@@ -21,7 +27,9 @@ export const FREE_MODELS = new Set(CATALOG.filter((m) => m.free).map((m) => m.id
  *   本函数两者都写，因为它同时服务于静态与动态两处。
  * - `free`：是否消耗订阅/积分额度（不是 `rate===0`），漏写会让免费模型按付费计权。
  */
-export function toModelEntry(m) {
+export function toModelEntry(m, { multimodal } = {}) {
+  const upstream = upstreamModelId(m.id)
+  const isImage = multimodal ?? MULTIMODAL_MODEL_IDS.has(upstream)
   return {
     id: m.id,
     name: m.name,
@@ -33,13 +41,13 @@ export function toModelEntry(m) {
     toolcall: true,
     reasoning: true,
     attachment: false,
-    modalities: { input: ["text"], output: ["text"] },
+    modalities: { input: isImage ? ["text", "image"] : ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
       reasoning: true,
       toolcall: true,
       attachment: false,
-      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      input: { text: true, image: isImage, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
     },
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },

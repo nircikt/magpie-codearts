@@ -10,6 +10,7 @@ import { join, dirname } from "node:path"
 import { utf8, beijingDay } from "./util.mjs"
 import { signRequestHuawei } from "./sign.mjs"
 import { signV11 } from "./v11.mjs"
+import { OA_TOKEN_RATES_PATH, OA_NEVER_MODEL_IDS, isOaNeverModel, upstreamModelId } from "./internal.mjs"
 
 export const OA_PROVIDER = "officeace"
 export const OA_MODELS_PATH = "/v2/models"
@@ -61,8 +62,25 @@ export const OA_FALLBACK_MODELS = {
   "openpangu-2.1-pro": { name: "openPangu-2.1-Pro", context: 1_000_000, output: 128_000 },
 }
 
-/** 永远 404 的 id（实测），任何目录都不列。 */
-export const OA_UNAVAILABLE_IDS = new Set(["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-bnt", "deepseek-v4-pro"])
+/** 永远 404 的 id（实测），任何目录都不列。与 internal.mjs 的 OA_NEVER_MODEL_IDS 同集，
+ *  以 internal.mjs 为准，这里只是沿用旧导出名。 */
+export const OA_UNAVAILABLE_IDS = OA_NEVER_MODEL_IDS
+
+// ═══ OfficeAce 内部计费通道（倍率表）══════════════════════════════
+// 上一次成功读到的倍率表（模块级）：读失败时保留上一份好表。
+// 空表会让 /v2/models 注册表的 26 条（19 条实测不可调）全回到用户面前。
+let oaRatesLastGood = null
+
+/** 日志通道（宿主可注入；默认静默，与 makeLogger 同语义）。 */
+let oaLog = () => {}
+export function setOaLogger(fn) {
+  if (typeof fn === "function") oaLog = fn
+}
+
+/** 清掉模块级倍率表（测试隔离用）。 */
+export function resetOaRatesCache() {
+  oaRatesLastGood = null
+}
 
 const TIMEOUT_MS = 30_000
 
@@ -360,6 +378,61 @@ const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_BONUS_CLAIM_PATH}`
   return { ok: true, data: r.json }
 }
 
+/**
+ * `GET {SUB}/v1/model-token-rates` —— OfficeAce 内部计费通道：真正可计费的模型清单。
+ *
+ * /v2/models 只是注册表（实测 26 条，多数对话回 `404 ModelArts.81009 Invalid model`）；
+ * 订阅域的倍率表才是可计费白名单（实测 9 条）。用与 /v1/subscription 相同的 V11 签名读取。
+ * 解析失败返回 `null`（调用方回退上一份好表），并记日志。
+ *
+ * 返回规范化列表 `[{ id, name, rate, reasoning?, context?, output? }]`：
+ * - `id`：上游真实模型 id（`model_name` 尾部换行 trim 后；也是白名单匹配键）；
+ * - `name`：显示名（与 id 同源，trim 后）；
+ * - `rate`：账号消耗系数（`cost_coefficient`），倍率表没有的行不入表；
+ * - `reasoning`/`context`/`output`：上游行若带则带上（可选）。
+ */
+export async function fetchOaTokenRates(cred, fetcher = globalThis.fetch) {
+  try {
+    const r = await v11Request(cred, `${OA_SUBSCRIPTION_BASE}${OA_TOKEN_RATES_PATH}`, "GET", undefined, fetcher)
+    if (!r.ok || !r.json) {
+      oaLog("warn", `OfficeAce 倍率表读取失败（HTTP ${r.status}），回退上一份好表`)
+      return null
+    }
+    const rows = Array.isArray(r.json)
+      ? r.json
+      : Array.isArray(r.json?.models) ? r.json.models
+      : Array.isArray(r.json?.data) ? r.json.data
+      : Array.isArray(r.json?.rates) ? r.json.rates
+      : []
+    const list = []
+    for (const row of rows) {
+      // 厂商的 `model_name` 带尾部换行（"kimi-k3\n"），必须 trim
+      const raw = row?.model_name ?? row?.modelName ?? row?.model ?? row?.name
+      const name = typeof raw === "string" ? raw.trim() : ""
+      if (!name) continue
+      const rate = Number(row?.cost_coefficient ?? row?.costCoefficient ?? row?.rate)
+      if (!Number.isFinite(rate)) continue
+      const entry = { id: name, name, rate }
+      const reasoning = row?.reasoning
+      if (typeof reasoning === "boolean") entry.reasoning = reasoning
+      const context = Number(row?.context ?? row?.context_length)
+      if (Number.isFinite(context)) entry.context = context
+      const output = Number(row?.output ?? row?.max_output)
+      if (Number.isFinite(output)) entry.output = output
+      list.push(entry)
+    }
+    if (!list.length) {
+      oaLog("warn", "OfficeAce 倍率表解析为空，回退上一份好表")
+      return null
+    }
+    oaRatesLastGood = list
+    return list
+  } catch (e) {
+    oaLog("warn", `OfficeAce 倍率表读取异常，回退上一份好表：${e?.message ?? e}`)
+    return null
+  }
+}
+
 // ═══ MaaS：模型目录与聊天 ═════════════════════════════════════════
 
 export const basicAuth = (cred) => "Basic " + Buffer.from(`${cred.model_app_key}:${cred.model_app_secret}`).toString("base64")
@@ -370,34 +443,106 @@ export const maasBase = (cred) => {
   return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
 }
 
-/** 读 MaaS 模型目录（catalog ∩ token-rates）。 */
+/**
+ * 从 `/v2/models` 注册表（或静态 `OA_FALLBACK_MODELS`）里裁出可计费模型：
+ * - 优先用 rates 表的 id 白名单（本次读不到时用模块级上一份好表）；
+ * - 永远剔除 `OA_NEVER_MODEL_IDS`（实测必 404 的三个 id，任何目录都不列）；
+ * - 名称带账号倍率（`GLM-5.3 · x0.18`）；`model_name` 尾部换行 trim；
+ * - 倍率表从未读成功时退化为实测可调用的静态集，绝不返回空表把不可调 id 放回用户面前。
+ *
+ * 返回 `{ [id]: { id, name, context, output, rate? } }`。
+ */
+export function filterBillableModels(rows, rates = null) {
+  const fresh = Array.isArray(rates) && rates.length ? rates : null
+  if (fresh) oaRatesLastGood = fresh
+  const table = fresh ?? oaRatesLastGood
+  const whiteIds = table ? new Set(table.map((r) => r.id)) : new Set(Object.keys(OA_FALLBACK_MODELS))
+  const source = Array.isArray(rows) && rows.length
+    ? rows
+    : Object.entries(OA_FALLBACK_MODELS).map(([id, def]) => ({ id, name: def.name }))
+  const out = {}
+  for (const row of source) {
+    const raw = typeof row === "string" ? row : row?.id
+    if (typeof raw !== "string" || !raw) continue
+    const id = upstreamModelId(raw)
+    if (isOaNeverModel(id)) continue
+    if (!whiteIds.has(id)) continue
+    const def = OA_FALLBACK_MODELS[id]
+    const baseName = typeof row?.name === "string" && row.name.trim() ? row.name.trim() : (def?.name ?? id)
+    const rate = table?.find((r) => r.id === id)?.rate
+    out[id] = {
+      id,
+      name: rate !== undefined && rate !== 1 ? `${baseName} · x${rate}` : baseName,
+      context: def?.context ?? 1_000_000,
+      output: def?.output ?? 128_000,
+      ...(Number.isFinite(rate) ? { rate } : {}),
+    }
+  }
+  return out
+}
+
+/** OfficeAce 模型 → magpie model 条目（复用本仓库 `toModelEntry` 的形状）。
+ *  OfficeAce 的 id 可能带 `officeace/` 前缀，provider 层剥掉后再构造。 */
+export function oaModelEntry(def) {
+  const upstream = upstreamModelId(String(def?.id ?? ""))
+  const ctx = Number(def?.context)
+  const out = Number(def?.output)
+  return {
+    id: upstream,
+    name: String(def?.name ?? upstream),
+    api: { id: upstream, url: "", npm: "@ai-sdk/openai-compatible" },
+    status: "active",
+    limit: { context: Number.isFinite(ctx) ? ctx : 1_000_000, output: Number.isFinite(out) ? out : 128_000 },
+    free: def?.free === true,
+    tool_call: true,
+    toolcall: true,
+    reasoning: true,
+    attachment: false,
+    modalities: { input: ["text"], output: ["text"] },
+    capabilities: {
+      temperature: true,
+      reasoning: true,
+      toolcall: true,
+      attachment: false,
+      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+    },
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    ...(Number.isFinite(def?.rate) ? { rate: def.rate } : {}),
+  }
+}
+
+/**
+ * 读 MaaS 模型目录：注册表 ∩ 计费倍率表，永不列必 404 的 id。
+ *
+ * 能读到 rates 时用可计费清单；读不到时回退现有静态表并保留上一份好表
+ * （模块级 `oaRatesLastGood`），空表会把不可调 id 放回用户面前。
+ */
 export async function maasModels(cred, fetcher = globalThis.fetch) {
   const base = maasBase(cred)
+  let rows = []
   try {
-const res = await fetcher(`${base}${OA_MODELS_PATH}`, {
+    const res = await fetcher(`${base}${OA_MODELS_PATH}`, {
       headers: { accept: "application/json", authorization: basicAuth(cred) },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
-    if (!res.ok) return null
-    const j = await res.json().catch(() => null)
-    const rows = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : []
-    const out = {}
-    for (const row of rows) {
-      const id = typeof row === "string" ? row : row?.id
-      if (typeof id !== "string" || !id) continue
-      if (OA_UNAVAILABLE_IDS.has(id)) continue
-      const def = OA_FALLBACK_MODELS[id]
-      out[id] = {
-        id,
-        name: def?.name ?? (typeof row?.name === "string" ? row.name : id),
-        context: def?.context ?? 1_000_000,
-        output: def?.output ?? 128_000,
-      }
+    if (res.ok) {
+      const j = await res.json().catch(() => null)
+      rows = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : []
     }
-    return Object.keys(out).length ? out : null
   } catch {
-    return null
+    // 注册表读不到不算登录失效：回退静态表
   }
+  const rates = await fetchOaTokenRates(cred, fetcher).catch(() => null)
+  const billable = filterBillableModels(rows, rates)
+  if (Object.keys(billable).length) return billable
+  // 注册表零交集或读不到：回退实测静态表（只剔必 404，不再受倍率表约束）
+  const fallback = {}
+  for (const [id, def] of Object.entries(OA_FALLBACK_MODELS)) {
+    if (isOaNeverModel(id)) continue
+    fallback[id] = { id, name: def.name, context: def.context, output: def.output }
+  }
+  return fallback
 }
 
 /** 一次 MaaS 聊天：Bearer → Basic，去 provider 前缀。
