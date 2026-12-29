@@ -14,7 +14,7 @@ export const REDIRECT_PATH = "/oauth/callback"
 
 const TOKEN_TIMEOUT_MS = 30_000
 
-const KEYS = ["access_key_id", "secret_access_key", "security_token", "expires_at", "refresh_token", "code_verifier", "dpop_private_key_jwk", "session_id"]
+const KEYS = ["access_key_id", "secret_access_key", "security_token", "expires_at", "refresh_token", "code_verifier", "dpop_private_key_jwk", "session_id", "rotation_seq"]
 
 /**
  * magpie 账号记录 → 我们的凭据对象。`access` 是 sign-in 时写入的 JSON 串。
@@ -388,7 +388,7 @@ function newerGeneration(candidate, current) {
   const cSeq = rotationSeqOf(candidate)
   const curSeq = rotationSeqOf(current)
   if (cSeq && curSeq) return cSeq > curSeq
-  if (cSeq) return true
+  if (cSeq) return expiryOf(candidate) >= expiryOf(current)
   if (curSeq) return false
   return expiryOf(candidate) > expiryOf(current)
 }
@@ -396,12 +396,16 @@ function newerGeneration(candidate, current) {
 function validRescue(c, cred) {
   if (!newerRescue(c, cred)) return false
   // 过期账本仍可救回（refresh_token 一次性，access 过期不等于令牌失效）；
-  // 只有双方都有 rotation_seq 时才代数比对，杜绝旧代账本盖掉新代凭据。
+  // 但候选必须**严格更新**：旧备份（plugin-auth.json.bak*）里同 session 的旧凭据带更早的
+  // expires_at（且旧记录没有 rotation_seq），绝不能当成「新一代」救回来——
+  // 0.5.0 之前这里对两枚无 seq 的凭据无条件 return true，旧备份反复盖掉最新代，
+  // 表现为续期永远吐回过期凭据 → APIG.0602 → 401 登录已失效 → 额度「统计接口无响应」。
   const cSeq = rotationSeqOf(c)
   const curSeq = rotationSeqOf(cred)
   if (cSeq && curSeq) return cSeq > curSeq
   if (curSeq && !cSeq) return false
-  return true
+  if (cSeq && !curSeq) return expiryOf(c) >= expiryOf(cred)
+  return expiryOf(c) > expiryOf(cred)
 }
 
 function newerOf(a, b) {
@@ -638,4 +642,17 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
   } finally {
     inflight.delete(accountKey)
   }
+}
+
+/**
+ * 续期到「可用」为止：refreshOnce 从账本/备份救回的是最新一代，但它的 access
+ * 可能已经过期（账本允许过期救援）。此时必须拿救回来的 refresh_token 再向 STS
+ * 真换发一次，否则调用方拿着过期 security_token 重试只会再吃 APIG.0602。
+ */
+export async function renewUsable(cred, { fetcher = fetch, force = true, maxHops = 2 } = {}) {
+  let out = await refreshOnce(cred, { fetcher, force })
+  for (let i = 0; i < maxHops && expiryOf(out.cred) <= Date.now() + 60_000 && out.cred.refresh_token; i++) {
+    out = await refreshOnce(out.cred, { fetcher, force: true })
+  }
+  return out
 }

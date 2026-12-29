@@ -8,7 +8,13 @@ import { generateKeyPairSync } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import test from "node:test"
+import test, { after } from "node:test"
+
+// 看门狗定时器在生产代码里刻意 unref（不拖住宿主进程退出）。测试子进程里没有别的活跃句柄时，
+// Node 22 的事件循环会先排空，正在等 watchdog 的用例被误判 cancelledByParent；
+// 这里挂一个 ref 计时器兜底，整文件跑完再释放。
+const keepAlive = setInterval(() => {}, 1000)
+after(() => clearInterval(keepAlive))
 
 const { parseSse, foldAnswer, guardUpstreamStream, sendChat, shortenToolNames, restoreToolNamesInStream } = await import("../src/chat.mjs")
 const { maasChat, basicFingerprint } = await import("../src/officeace.mjs")

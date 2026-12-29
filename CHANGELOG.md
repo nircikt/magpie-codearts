@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.5.1 — 2026-12-30
+
+**修复「额度卡片 积分读数异常（统计接口无响应）/ 聊天报 CodeArts 登录已失效」的根因：旧备份凭据冒充「新一代」反复救回过期 token。**
+
+- 根因（0.3.17 引入，0.3.18 / 0.5.0 未修）：
+  - `credentialOf()` 的 `KEYS` 不含 `rotation_seq`，读回的账号记录永远丢代数；
+  - `validRescue()` 只在「双方都有 rotation_seq」时才比较，两枚都没有时无条件 `return true`；
+  - `authoritativeCredential()` 会把 `plugin-auth.json.bak*` 里同 `session_id` 的旧备份当成权威代返回，
+    与当前代同为「无 seq」→ 旧代（expires_at 更早）被当成合法救援 → `refreshOnce` 返回 `reused:true` 的过期凭据且**不打 STS**；
+  - loader 把救援结果写回 `plugin-auth.json` → 旧 security_token 继续上网关 → `APIG.0602 the security token has expired`（400）
+    → 被包装成 `CodeArts 登录已失效` 401 → 宿主标 lapsed → `usage()` 拿过期 token 调统计接口读不到 → 卡片「CodeArts 积分读数异常（统计接口无响应）」。每次续期都在旧备份之间来回「救」，越修越坏。
+- 修复：
+  - `KEYS` 补 `rotation_seq`，代际随凭据持久化；
+  - `validRescue` / `newerGeneration` 改为**严格判新**：有 seq 比 seq；只有一方有 seq 时按 expires_at 判（当前方有 seq 的旧代直接拒绝）；都无 seq 时必须 `expires_at` 严格更晚才算救援，旧备份再也冒充不了新一代；
+  - 新增 `renewUsable()`：`refreshOnce` 从耐用账本救回的可能是「最新代但 access 已过期」，此时拿它的 refresh_token 再向 STS 真换发一次（最多 2 跳），
+    loader 被动续期、`auth.refresh`、OfficeAce 续期、`rescue_credential` 动作全部改走它；账号库被旧凭据污染时首次请求即可自愈，无需重新登录。
+- 测试：`tests/refresh-durability.test.mjs` 新增 3 条回归（旧备份不得冒充救援、污染记录经账本救回并继续换发、`auth.refresh` 自愈为可用凭据）；
+  修 `tests/audit.test.mjs` / `tests/chat-errors.test.mjs` 在 Node 22 下因 unref 看门狗定时器事件循环先排空导致的 `cancelledByParent`；
+  全量 **167/167 通过**，check **124 assertions OK**，UA 门禁 **4 files OK**。
+
 ## 0.5.0 — 2026-12-29
 
 **对标全网 7 个同类 CodeArts 插件，P0/P1/P2 全量修复：候选路由、思考档位、OfficeAce 独立 provider、隔离加号登录、卡片操作与运营闭环。**

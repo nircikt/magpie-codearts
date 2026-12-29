@@ -1,7 +1,12 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { after } from "node:test"
 
 import { sendChat, reshapeChatBody, vendorErrorOf, guardUpstreamStream, isBrokeError, upstreamErrorOf } from "../src/chat.mjs"
+
+// 首帧超时定时器刻意 unref（不拖住宿主进程退出）；测试子进程没有其他活跃句柄时事件循环会先排空，
+// 把等待 watchdog 的用例误判成 cancelledByParent（Node 22）。挂一个 ref 计时器兜底，整文件跑完释放。
+const keepAlive = setInterval(() => {}, 1000)
+after(() => clearInterval(keepAlive))
 
 const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
 

@@ -6,7 +6,7 @@
 // 协议事实（端点 / 签名算法 / 凭据字段）来自厂商协议本身；代码为本仓库
 // 自研实现，不依赖上游插件。
 
-import { credentialOf, credentialFromTokenResponse, refreshOnce, accountIdentityOf, persistCredential, sessionIdsOf, stableCacheKey } from "./src/auth.mjs"
+import { credentialOf, credentialFromTokenResponse, renewUsable, accountIdentityOf, persistCredential, sessionIdsOf, stableCacheKey } from "./src/auth.mjs"
 import { keyPairFromStoredJwk } from "./src/crypto.mjs"
 import { readUsage, clearUsageCache } from "./src/usage.mjs"
 import { runDailyCheckin } from "./src/checkin.mjs"
@@ -507,7 +507,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
             }
             next = { ...read.cred, refresh_token: "", source: cred.source }
           } else {
-          ;({ cred: next } = await refreshOnce(cred, { fetcher: hostFetch }))
+          ;({ cred: next } = await renewUsable(cred, { fetcher: hostFetch, force: false }))
           }
         } catch (e) {
           // 真死（invalid_grant/缺 refresh_token）才判退出；网络抖动/限流/别人正在刷
@@ -756,7 +756,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               // 指纹没变就不重发（上游 PR #1246）。续期结果走宿主合并写回。
               const renew = async () => {
                 // 非 force：凭据没到续期窗口就跳过 STS（不烧一次性 token），只重跑 CLAW 补对子
-                const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch })
+                const { cred: next, reused } = await renewUsable(cred, { fetcher: hostFetch, force: false })
                 const hydrated = await withMaas({ ...next }, hostFetch, { force: true })
                 const latest = (await getAuth()) ?? auth
                 // 续期写回要带上刚补到的 Basic 对子：否则会把上一步写进记录的对子抹掉，
@@ -859,7 +859,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                 expiresMsOf(cred) <= Date.now() + 60_000
               if (expiredToken && reallyExpired) {
                 try {
-                  const { cred: next, reused } = await refreshOnce(cred, { fetcher: hostFetch, force: true })
+                  const { cred: next, reused } = await renewUsable(cred, { fetcher: hostFetch, force: true })
                   // 合并写回：整体替换会丢账号上的 uid/别名/OA 字段（client.auth.set 是替换语义）；
                   // 救援复用（reused）但凭据确实换了也要写回，否则记录停留在旧 token 上反复 401
                   if (!reused || next.security_token !== cred.security_token) {
@@ -1002,7 +1002,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
         }
         if (id === "rescue_credential") {
           try {
-            const { cred: next } = await refreshOnce(cred, { fetcher: hostFetch, force: true })
+            const { cred: next } = await renewUsable(cred, { fetcher: hostFetch, force: true })
             const latest = (await getAuth()) ?? auth
             await persistCredential(client, { ...latest, ...recordOf(carryMaasFields(latest, next)), ...(latest.name ? { name: latest.name } : {}) }, PROVIDER)
             clearUsageCache()

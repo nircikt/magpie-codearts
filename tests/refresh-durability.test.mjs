@@ -199,3 +199,91 @@ test("救援/复用绝不倒写耐用账本；过期账本仍可救回，开刷�
     assert.equal(JSON.parse(readFileSync(durable, "utf8")).cred.expires_at, expired)
   })
 })
+
+// ── 0.5.1 回归：旧备份冒充「新一代」把最新 refresh_token 顶掉 ──────────────
+// 现场：0.3.17~0.5.0 的 validRescue 对两枚都没有 rotation_seq 的凭据无条件 return true，
+// authoritativeCredential 又把 plugin-auth.json.bak* 里同 session 的旧凭据当成权威代返回，
+// refreshOnce 于是 reused:true 吐回过期凭据、根本不打 STS；loader 把它写回账号库 →
+// APIG.0602 → 401 登录已失效 → 宿主标 lapsed → usage 统计接口读不到额度。
+test("旧备份里同 session 的旧凭据不得冒充救援（旧代不盖新代，照常打 STS）", async (t) => {
+  await withTempEnv(t, async ({ config }) => {
+    const { refreshOnce } = await import("../src/auth.mjs")
+    const cur = makeCred({
+      security_token: "CUR", refresh_token: "R-CUR",
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    })
+    const stale = makeCred({
+      security_token: "STALE", refresh_token: "R-STALE",
+      expires_at: new Date(Date.now() - 3600_000).toISOString(),
+    })
+    const rec = (c) => ({ type: "oauth", access: JSON.stringify(c), refresh: c.refresh_token, expires: Date.parse(c.expires_at) })
+    writeFileSync(join(config, "plugin-auth.json"), JSON.stringify({ codearts: rec(cur) }))
+    writeFileSync(join(config, "plugin-auth.json.bak"), JSON.stringify({ codearts: rec(stale) }))
+    writeFileSync(join(config, "plugin-auth.json.bak-20261228-060620"), JSON.stringify({ codearts: rec({ ...stale, security_token: "OLDER", refresh_token: "R-OLDER" }) }))
+    let calls = 0
+    const out = await refreshOnce(cur, { force: true, fetcher: async () => { calls++; return stsOk("R-NEXT", "FRESH")() } })
+    assert.equal(calls, 1, "旧备份不是权威代，必须真打 STS")
+    assert.equal(out.reused, false)
+    assert.equal(out.cred.security_token, "FRESH")
+    assert.equal(out.cred.refresh_token, "R-NEXT")
+  })
+})
+
+test("被旧凭据污染的账号记录：靠耐用账本救回最新代，并可再换发到可用凭据", async (t) => {
+  await withTempEnv(t, async ({ config }) => {
+    const { refreshOnce, renewUsable } = await import("../src/auth.mjs")
+    const { createHash } = await import("node:crypto")
+    const newest = makeCred({
+      security_token: "NEWEST", refresh_token: "R-NEWEST",
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    })
+    const stale = makeCred({
+      security_token: "STALE", refresh_token: "R-STALE",
+      expires_at: new Date(Date.now() - 7200_000).toISOString(),
+    })
+    const key = createHash("sha256").update(newest.session_id).digest("hex").slice(0, 24)
+    writeFileSync(join(config, `codearts-credential-${key}.json`), JSON.stringify({ at: Date.now(), cred: newest }))
+    writeFileSync(join(config, "plugin-auth.json"), JSON.stringify({
+      codearts: { type: "oauth", access: JSON.stringify(stale), refresh: stale.refresh_token, expires: Date.parse(stale.expires_at) },
+    }))
+    // 1) refreshOnce 先把旧记录救回账本里的最新代（不打 STS、不烧旧 token）
+    const first = await refreshOnce(stale, { force: true, fetcher: stsUsed() })
+    assert.equal(first.reused, true)
+    assert.equal(first.cred.security_token, "NEWEST")
+    // 2) 最新代 access 也已过期：renewUsable 必须拿它再去 STS 真换发一次
+    let calls = 0
+    const out = await renewUsable(stale, { force: true, fetcher: async () => { calls++; return stsOk("R-FRESH", "FRESH")() } })
+    assert.equal(calls, 1, "救回的代际已过期时必须继续换发")
+    assert.equal(out.cred.security_token, "FRESH")
+    assert.equal(out.cred.refresh_token, "R-FRESH")
+  })
+})
+
+test("auth.refresh：账号库被旧凭据污染时也能自愈为可用凭据（救回最新代后继续换发）", async (t) => {
+  await withTempEnv(t, async ({ config }) => {
+    const { CodeArtsPlugin } = await import("../index.mjs")
+    const { createHash } = await import("node:crypto")
+    const newest = makeCred({
+      security_token: "NEWEST", refresh_token: "R-NEWEST",
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    })
+    const stale = makeCred({
+      security_token: "STALE", refresh_token: "R-STALE",
+      expires_at: new Date(Date.now() - 7200_000).toISOString(),
+    })
+    const key = createHash("sha256").update(newest.session_id).digest("hex").slice(0, 24)
+    writeFileSync(join(config, `codearts-credential-${key}.json`), JSON.stringify({ at: Date.now(), cred: newest }))
+    const record = { type: "oauth", access: JSON.stringify(stale), refresh: stale.refresh_token, expires: Date.parse(stale.expires_at) }
+    writeFileSync(join(config, "plugin-auth.json"), JSON.stringify({ codearts: record }))
+    let calls = 0
+    const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, {
+      fetch: async () => { calls++; return stsOk("R-FRESH", "FRESH")() },
+    })
+    const out = await plugin.auth.refresh(record)
+    assert.equal(calls, 1)
+    const next = JSON.parse(out.access)
+    assert.equal(next.security_token, "FRESH")
+    assert.equal(out.refresh, "R-FRESH")
+    assert.equal(next.session_id, newest.session_id, "换发沿用同一 session_id")
+  })
+})
