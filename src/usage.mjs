@@ -5,7 +5,9 @@ import { stableCacheKey } from "./auth.mjs"
 const CACHE_MS = 60_000
 // 失败只缓存 5s：宿主下一轮读卡就该重试，别把一次抖动锁一分钟（skill §4）
 const FAIL_CACHE_MS = 5_000
-let cache = { at: 0, key: "", value: null }
+// 按账号分槽 + inflight 去重：双账号交替时原单槽缓存每次 miss，统计接口白打。
+const cache = new Map() // stableKey -> { at, value }
+const inflight = new Map() // stableKey -> Promise<value>
 
 const numOr = (v) => (Number.isFinite(Number(v)) ? Number(v) : undefined)
 
@@ -36,13 +38,23 @@ const CREDIT_WINDOWS = [
  */
 export async function readUsage(cred, { fetcher = fetch, now = Date.now() } = {}) {
   const key = stableCacheKey(cred)
-  const ttl = cache.value?.error ? FAIL_CACHE_MS : CACHE_MS
-  if (cache.value && cache.key === key && now - cache.at < ttl) return cache.value
+  if (!key) return { error: "CodeArts 凭据缺少稳定账号身份", windows: [], signIn: "kept" }
+  const hit = cache.get(key)
+  if (hit && now - hit.at < (hit.value?.error ? FAIL_CACHE_MS : CACHE_MS)) return hit.value
+  if (inflight.has(key)) return inflight.get(key)
+  const task = (async () => {
+    const value = await loadUsage(cred, { fetcher, now })
+    cache.set(key, { at: now, value })
+    return value
+  })().finally(() => inflight.delete(key))
+  inflight.set(key, task)
+  return task
+}
 
+async function loadUsage(cred, { fetcher, now }) {
   const stats = await readStats(cred, fetcher)
   if (!stats) {
     const value = { error: "CodeArts 积分读数异常（统计接口无响应）", windows: [], signIn: "kept" }
-    cache = { at: now, key, value }
     return value
   }
 
@@ -120,7 +132,6 @@ export async function readUsage(cred, { fetcher = fetch, now = Date.now() } = {}
     ].filter(Boolean).join(" · "),
     signIn: "kept",
   }
-  cache = { at: now, key, value }
   return value
 }
 
@@ -134,5 +145,6 @@ function fmt(n) {
 }
 
 export function clearUsageCache() {
-  cache = { at: 0, key: "", value: null }
+  cache.clear()
+  inflight.clear()
 }

@@ -8,6 +8,7 @@ export const OPENGW_HOST = "https://opengw.developer.huaweicloud.com"
 export const CHAT_API_BASE = `${SNAP_HOST}/api/v2`
 export const STATS_URL = `${SNAP_HOST}/snap-manager/v1/statistics/plugin`
 export const MODEL_BUILTIN_URL = `${SNAP_HOST}/v1/model/builtin`
+export const MODEL_VARIANTS_URL = `${SNAP_HOST}/v1/model/thinking-variants`
 export const CREDIT_PAGE_URL = `${SNAP_HOST}/snap-manager/v1/package/credit/page`
 export const CREDIT_OVERVIEW_URL = `${SNAP_HOST}/v1/ops/credit/overview`
 export const creditCampaignUrl = (id) => `${SNAP_HOST}/v1/ops/credit/campaign/${encodeURIComponent(id)}?pageNum=1&pageSize=100`
@@ -141,6 +142,32 @@ export function parseVendorDate(value) {
   return Number.isFinite(ms) ? ms : 0
 }
 
+/** 服务端公布的思考档位（按模型 id）；解析失败给 null。 */
+export async function readThinkingVariants(cred, fetcher = globalThis.fetch, { timeoutMs = 6_000 } = {}) {
+  try {
+    const r = await signedRequest(cred, "GET", MODEL_VARIANTS_URL, undefined, {
+      extraHeaders: { "content-type": "application/json" },
+      fetcher,
+      timeoutMs,
+    })
+    if (!r.ok || !r.json) return null
+    const rows = Array.isArray(r.json) ? r.json : Array.isArray(r.json.variants) ? r.json.variants : Array.isArray(r.json.data) ? r.json.data : []
+    const out = {}
+    for (const row of rows) {
+      const id = String(row?.modelId ?? row?.model_id ?? row?.id ?? "").trim()
+      if (!id) continue
+      const raw = row?.variants ?? row?.thinkingVariants ?? row?.efforts ?? row?.levels ?? []
+      const list = (Array.isArray(raw) ? raw : String(raw).split(","))
+        .map((v) => String(typeof v === "object" ? (v?.level ?? v?.name ?? v?.effort ?? "") : v).trim().toLowerCase())
+        .filter((v) => ["low", "medium", "high"].includes(v))
+      if (list.length) out[id] = [...new Set(list)]
+    }
+    return Object.keys(out).length ? out : null
+  } catch {
+    return null
+  }
+}
+
 /** 模型内置目录（账号自己的），解析失败给 null。 */
 export async function readBuiltinModels(cred, fetcher = globalThis.fetch) {
   try {
@@ -223,9 +250,9 @@ export async function benefitBalance(cred, fetcher = globalThis.fetch) {
  *    认证类活动（STUDENT_CERTIFIED）直连 claim 会被服务端回
  *    `40001 该活动类型需要先通过触发接口激活`，所以只认 claimable。
  */
-export async function dailyCampaigns(cred, fetcher = globalThis.fetch) {
+export async function dailyCampaigns(cred, fetcher = globalThis.fetch, { timeoutMs } = {}) {
   try {
-const r = await signedRequest(cred, "GET", OPS_DELIVERY_URL, undefined, { fetcher })
+const r = await signedRequest(cred, "GET", OPS_DELIVERY_URL, undefined, { fetcher, ...(timeoutMs ? { timeoutMs } : {}) })
     if (!r.ok || !r.json) return { error: `活动列表读取失败：HTTP ${r.status}` }
     const items = Array.isArray(r.json?.data?.items)
       ? r.json.data.items
@@ -239,9 +266,9 @@ const r = await signedRequest(cred, "GET", OPS_DELIVERY_URL, undefined, { fetche
 }
 
 /** 领取一个活动项；{campaignId, channel}。失败给 { ok:false, message }。 */
-export async function claimCampaign(cred, campaignId, fetcher = globalThis.fetch) {
+export async function claimCampaign(cred, campaignId, fetcher = globalThis.fetch, { timeoutMs } = {}) {
   try {
-const r = await signedRequest(cred, "POST", OPS_CLAIM_URL, { campaignId, channel: OPS_CHANNEL }, { fetcher })
+const r = await signedRequest(cred, "POST", OPS_CLAIM_URL, { campaignId, channel: OPS_CHANNEL }, { fetcher, ...(timeoutMs ? { timeoutMs } : {}) })
     if (!r.ok) return { ok: false, code: String(r.json?.code ?? r.status), message: r.json?.message ?? `HTTP ${r.status}` }
     return { ok: true, data: r.json }
   } catch (e) {
@@ -250,9 +277,9 @@ const r = await signedRequest(cred, "POST", OPS_CLAIM_URL, { campaignId, channel
 }
 
 /** 确认一笔领取（benefit.id 存在才需要）；不确认积分会一直 pending。 */
-export async function confirmCampaign(cred, campaignId, fetcher = globalThis.fetch) {
+export async function confirmCampaign(cred, campaignId, fetcher = globalThis.fetch, { timeoutMs } = {}) {
   try {
-const r = await signedRequest(cred, "POST", OPS_CONFIRM_URL, { campaignId }, { fetcher })
+const r = await signedRequest(cred, "POST", OPS_CONFIRM_URL, { campaignId }, { fetcher, ...(timeoutMs ? { timeoutMs } : {}) })
     return r.ok
   } catch {
     return false

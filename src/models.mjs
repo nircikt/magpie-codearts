@@ -57,3 +57,45 @@ export function toModelEntry(m, { multimodal } = {}) {
 export function staticModels() {
   return Object.fromEntries(CATALOG.map((m) => [m.id, toModelEntry(m)]))
 }
+
+/**
+ * 模型表装饰：积分倍率写进显示名（选号时直接看出贵不贵）+ 白名单 + 服务端思考档位。
+ * 只动 name 与附加字段，绝不动 id / api.id / capabilities。
+ */
+export function decorateModels(models, { showRatios = true, whitelist = "", variants = null } = {}) {
+  const allow = String(whitelist ?? "")
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const out = {}
+  for (const [id, entry] of Object.entries(models ?? {})) {
+    if (allow.length) {
+      const bare = id.replace(/^officeace-/, "")
+      if (!allow.includes(id) && !allow.includes(bare) && !allow.includes(upstreamModelId(id))) continue
+    }
+    const e = { ...entry }
+    if (showRatios) {
+      const ratio = e.ratio || e.rate || ""
+      const off = e.offPeakRatio && e.offPeakRatio !== ratio ? `（闲时 ${e.offPeakRatio}）` : ""
+      if (ratio && !String(e.name ?? "").includes(String(ratio))) {
+        e.name = `${e.name ?? id} · ${ratio}${off}`
+      }
+    }
+    if (variants && typeof variants === "object") {
+      const v = variants[upstreamModelId(id)] ?? variants[id.replace(/^officeace-/, "")] ?? variants[id]
+      if (Array.isArray(v) && v.length) e.reasoningVariants = v
+    }
+    out[id] = e
+  }
+  return out
+}
+
+/** 从合并模型表里挑出 OfficeAce 独立 provider 用的无前缀条目。 */
+export function officeaceOnlyModels(models) {
+  const out = {}
+  for (const [id, entry] of Object.entries(models ?? {})) {
+    if (!id.startsWith("officeace-")) continue
+    out[id.slice("officeace-".length)] = { ...entry, id: id.slice("officeace-".length), api: { ...entry.api, id: id.slice("officeace-".length) } }
+  }
+  return out
+}

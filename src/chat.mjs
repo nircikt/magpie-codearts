@@ -72,19 +72,31 @@ export function upstreamModelId(model) {
  * - 工具名截到 64 字符（返回映射供还原）。
  * 非聊天体（无 model + messages）返回 null。
  */
-export function reshapeChatBody(parsed, { thinking = true } = {}) {
+export function reshapeChatBody(parsed, { thinking = true, level = "", variants = null } = {}) {
   if (!parsed || typeof parsed.model !== "string" || !Array.isArray(parsed.messages)) return null
   const body = { ...parsed, model: upstreamModelId(parsed.model) }
 
   const spoken = typeof body.reasoning_effort === "string" ? body.reasoning_effort.trim().toLowerCase() : ""
+  // 服务端公布的档位（`/v1/model/thinking-variants`）：模型没列的档位直接丢弃，防 400
+  const modelVariants = variants && typeof variants === "object" ? variants[body.model] : null
+  const supported = (lvl) => !Array.isArray(modelVariants) || !modelVariants.length || modelVariants.includes(lvl)
+  const wanted = String(level ?? "").trim().toLowerCase()
   if (spoken) {
     if (NO_THINKING.has(spoken)) {
       delete body.reasoning_effort
       if (body.thinking === undefined) body.thinking = { type: "disabled" }
+    } else if (!supported(spoken)) {
+      delete body.reasoning_effort
+      if (body.thinking === undefined) body.thinking = { type: "enabled" }
     }
   } else if (body.thinking === undefined) {
     // 网关认的是对象形状 {type:"enabled"|"disabled"}；字符串会被拒
     body.thinking = thinking ? { type: "enabled" } : { type: "disabled" }
+    if (thinking && wanted && supported(wanted)) body.reasoning_effort = wanted
+  }
+  // 显式关思考时带 reasoning_effort 会互相打架：上游按 disabled 走，档位字段删掉
+  if (body.thinking && typeof body.thinking === "object" && body.thinking.type === "disabled" && body.reasoning_effort) {
+    delete body.reasoning_effort
   }
 
   for (const k of ["max_tokens", "max_completion_tokens"]) {
@@ -387,6 +399,14 @@ function drainBlocks(state, onJson) {
 
 function applyFrame(stats, json) {
   const choice = Array.isArray(json?.choices) ? json.choices[0] : null
+  // usage 帧（include_usage 末帧）：记到 stats，供本机用量统计
+  const usage = json?.usage
+  if (usage && typeof usage === "object") {
+    stats.usage = {
+      prompt: Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0,
+      completion: Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0,
+    }
+  }
   if (!choice) return false
   const delta = choice.delta ?? {}
   const content = typeof delta.content === "string" ? delta.content : ""
@@ -406,7 +426,7 @@ function applyFrame(stats, json) {
  * - 厂商错误：抛带 status/diag 的错误（403 无权 / 502 未发布）；
  * - 超时或流在出帧前结束：抛 502 空流错误（带诊断）。
  */
-export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRAME_TIMEOUT_MS, log } = {}) {
+export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRAME_TIMEOUT_MS, idleMs = IDLE_STREAM_MS, log } = {}) {
   const t0 = Date.now()
   const deadline = t0 + firstFrameMs
   const reader = res.body?.getReader()
@@ -507,7 +527,7 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
           for (;;) {
             let idleTimer
             const idle = new Promise((_, reject) => {
-              const left = IDLE_STREAM_MS - (Date.now() - lastDataAt)
+              const left = idleMs - (Date.now() - lastDataAt)
               if (left <= 0) {
                 reject(Object.assign(new Error("stream idle"), { idle: true }))
                 return
@@ -525,9 +545,9 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
                 } catch {
                   // 已断就算了
                 }
-                if (log) log("warn", `CodeArts ${model} 流空闲 ${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据帧，已中断上游`)
+                if (log) log("warn", `CodeArts ${model} 流空闲 ${(idleMs / 1000).toFixed(1)}s 无数据帧，已中断上游`)
                 controller.error(
-                  Object.assign(new Error(`CodeArts ${model} 流中断：${(IDLE_STREAM_MS / 1000).toFixed(1)}s 无数据帧（上游挂死）`), {
+                  Object.assign(new Error(`CodeArts ${model} 流中断：${(idleMs / 1000).toFixed(1)}s 无数据帧（上游挂死）`), {
                     status: 502,
                     diag: { ...stats, kind: "stream_idle", elapsedMs: Date.now() - t0 },
                   }),
@@ -703,6 +723,10 @@ export async function sendChat({
   fetcher = fetch,
   retryBaseMs = 2_000,
   firstFrameMs = FIRST_FRAME_TIMEOUT_MS,
+  idleMs = IDLE_STREAM_MS,
+  userAgent = "",
+  retryBudgetMs = 150_000,
+  onUsage = null,
   names = null,
   log,
   signal,
@@ -711,6 +735,7 @@ export async function sendChat({
 }) {
   // 只序列化一次：签名与发送必须是同一串字节，否则 x-sdk-content-sha256 对不上
   const buildPayload = (b) => utf8(JSON.stringify(b))
+  const retryDeadline = Date.now() + retryBudgetMs
 
   // 会话占满（TM.00001041）是瞬态：厂商限 3 个并发会话，等它空出来再发。
   /** 签名并发送一次（含会话占用重试）。返回 {res, text?}。 */
@@ -739,7 +764,7 @@ export async function sendChat({
     })
     headers.set("Content-Type", "application/json")
     headers.set("lang", "en")
-    headers.set("user-agent", CHAT_UA)
+    headers.set("user-agent", String(userAgent || CHAT_UA))
     headers.set("x-snap-traceid", randomHex(16))
     headers.set("x-ot-trace-id", randomHex(16))
     headers.set("x-ot-span-id", randomHex(8))
@@ -768,7 +793,9 @@ export async function sendChat({
       if (!SESSION_LIMIT_RE.test(text)) break
       // 有后备候选时立刻透传 429 让宿主换号，不再干等最多 30s
       if (fallback) break
-      await sleep(Math.min(15_000, sessionRetryDelayMs(attempt)), signal)
+      const wait = Math.min(15_000, sessionRetryDelayMs(attempt))
+      if (Date.now() + wait > retryDeadline) break
+      await sleep(wait, signal)
     }
     if (res.ok) return { res }
     return { res, text: await res.text().catch(() => ""), retryAfter: res.headers.get("retry-after") }
@@ -854,7 +881,14 @@ export async function sendChat({
   const res = outcome.res
 
   // 200 也可能藏着厂商错误帧或干脆不出帧 —— 先过看门狗再决定
-  const { response: guarded, stats } = await guardUpstreamStream(res, { model, firstFrameMs, log })
+  const { response: guarded, stats } = await guardUpstreamStream(res, { model, firstFrameMs, idleMs, log })
+  if (typeof onUsage === "function" && stats.usage) {
+    try {
+      onUsage(stats.usage)
+    } catch {
+      // 统计回调失败不影响响应
+    }
+  }
 
   // 工具名被截断过才重打包（罕见路径）；否则原样直通，零额外开销
   const streamed = names?.size ? restoreToolNamesInStream(guarded, names) : guarded

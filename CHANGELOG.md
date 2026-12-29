@@ -1,5 +1,29 @@
 # 更新记录
 
+## 0.5.0 — 2026-12-29
+
+**对标全网 7 个同类 CodeArts 插件，P0/P1/P2 全量修复：候选路由、思考档位、OfficeAce 独立 provider、隔离加号登录、卡片操作与运营闭环。**
+
+- P0 接入与路由：补 `magpie.providers.officeace` 独立 provider（无前缀模型 id）+ `officeace-` 旧目录兼容；
+  `config()` 与 `provider.models()` 在未登录时也返回静态模型；`auth.action` 实现 4 个卡片动作
+  （claim_daily / refresh_quota / rescue_credential / doctor），`usage.actions` 恰 4 个；
+  `checkin` 补 `until`（北京次日 0 点）与 `checkinActionRequired` 适配；provider 内联面板 + `magpie.agent` 桥接。
+- P0 思考与多模态：新增 `/v1/model/thinking-variants` 读取与 10min 缓存；`reshapeChatBody` 按模型支持的档位过滤
+  `reasoning_effort`（不支持档位丢弃防 400），支持 `reasoningLevel` 选项；`thinking:disabled` 时删档位字段；
+  图片输入自动回退视觉模型并加 `X-CodeArts-Vision-Fallback` 响应头。
+- P0 倍率与白名单：`decorateModels` 把倍率/闲时倍率写入模型显示名（不重复追加），`modelWhitelist` 可裁剪目录，
+  `showRatios` 可关；动态目录失败 30s TTL、成功 10min TTL + inflight 去重 + 落盘。
+- P0 网关护栏与 UA：`src/riskguard.mjs` 连续 429/5xx 8 次进入 5min 冷却、成功即清零；
+  `src/localusage.mjs` 逐账号记录本机 token 用量与会话槽位并在 `usage.note` 展示；
+  `src/environments.mjs` 校验企业端点与凭据 station 主机放行；`scripts/check-ua.mjs` + CI UA 门禁防止 `magpie/`/`node/` UA 吃 403。
+- P1 登录与端点：隔离浏览器加号入口（一次性 `mkdtemp` profile，不开调试端口，不碰日常配置）；
+  国际站登录（`STATIONS.international` + `station` 字段）；opt-in 永久 AK/SK；`customBaseUrl` 企业端点；
+  首帧/空闲/限流重试/排队四个超时与 `userAgent` 可配置。
+- P2 运营与运维：`autoCheckin` 每日首次请求异步签到；`autoInvite` 每日一次自动邀请（独立账本）；
+  `selfUpdate` opt-in 单包 pinned 安装（6h 节流 + 10min 锁、失败静默、不重启 magpie）；
+  `locale` zh/en 文案；`scripts/doctor.mjs` 只读诊断；`.github/workflows/ci.yml` 三道门禁。
+- 测试：新增 `tests/features.test.mjs` 7 条，全量 **164/164 通过**，check **124 assertions OK**，UA 门禁 **4 files OK**。
+
 ## 0.3.18 — 2026-12-29
 
 **按 12-28~29 真实运行态（186 条 usage / 135 次 routing）优化审核帧、空回复、缓存 AK 轮换与会话限流等待。**

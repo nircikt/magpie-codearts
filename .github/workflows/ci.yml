@@ -1,0 +1,54 @@
+name: Plugin check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Delivery check
+        run: node scripts/check.mjs
+      - name: UA gate
+        run: node scripts/check-ua.mjs
+      - name: Unit tests
+        run: node --test tests/*.test.mjs
+      - name: Doctor (read-only)
+        run: node scripts/doctor.mjs
+      - name: Encoding scan
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const cp = require('node:child_process')
+          const files = cp.execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
+            .split('\0').filter(Boolean)
+          const bad = []
+          const replacement = String.fromCodePoint(0xFFFD)
+          const control = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
+          for (const f of files) {
+            let st
+            try { st = fs.statSync(f) } catch { continue }
+            if (!st.isFile()) continue
+            const buf = fs.readFileSync(f)
+            if (buf.includes(0)) continue
+            buf.toString('utf8').split(/\r?\n/).forEach((line, i) => {
+              if (line.includes(replacement)) bad.push(`${f}:${i + 1}: U+FFFD`)
+              else if (control.test(line)) bad.push(`${f}:${i + 1}: control`)
+            })
+          }
+          if (bad.length) { console.error(bad.slice(0, 100).join('\n')); process.exit(1) }
+          console.log('Encoding scan passed: ' + files.length + ' tracked files')
+          NODE

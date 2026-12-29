@@ -1,0 +1,8 @@
+html, body { margin: 0; padding: 0; background: transparent; color: var(--fg, #ddd); font: 12px/1.5 system-ui, "Segoe UI", "PingFang SC", sans-serif; }
+body { padding: 8px 12px; }
+.bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.bar span { font-weight: 600; }
+button { font: inherit; padding: 3px 10px; border: 1px solid rgba(128, 128, 128, .5); border-radius: 6px; background: rgba(128, 128, 128, .18); color: inherit; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+#status { margin: 6px 0 0; color: var(--muted, #999); }
+@media (prefers-color-scheme: light) { html, body { color: #222; } #status { color: #666; } }

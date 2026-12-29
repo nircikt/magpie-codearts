@@ -20,6 +20,11 @@ ok(typeof pkg.magpie?.name === "string" && pkg.magpie.name.length > 0, "magpie.n
 ok(/^data:image\//.test(pkg.magpie?.icon ?? ""), "icon 是 data URI")
 ok(pkg.magpie?.maxConcurrency >= 1, "maxConcurrency 声明")
 ok(pkg.magpie?.providers?.codearts?.id === "codearts" && pkg.magpie.providers.codearts.name === "CodeArts", "magpie.providers.codearts 声明")
+ok(pkg.magpie?.providers?.officeace?.id === "officeace", "magpie.providers.officeace 独立 provider 声明")
+ok(pkg.magpie?.cardActions === true, "cardActions 能力声明")
+ok(Array.isArray(pkg.magpie?.panels) && pkg.magpie.panels.some((p) => p.slot === "provider"), "provider 面板声明")
+ok(typeof pkg.magpie?.options === "object" && Object.keys(pkg.magpie.options).length >= 10, "magpie.options 声明")
+ok(typeof pkg.magpie?.agent === "string", "magpie.agent 桥接声明")
 ok(pkg.files?.includes("scripts") && pkg.files?.includes("tests") && pkg.files?.includes("CHANGELOG.md"), "files 含 scripts/tests/CHANGELOG")
 
 // 单工厂导出（多导出会被当第二个插件）
@@ -34,7 +39,10 @@ ok(typeof plugin.auth?.loader === "function", "auth.loader")
 ok(typeof plugin.auth?.usage === "function", "auth.usage")
 ok(typeof plugin.auth?.refresh === "function", "auth.refresh（主动续期）")
 ok(typeof plugin.auth?.checkin === "function", "auth.checkin")
+ok(typeof plugin.auth?.action === "function", "auth.action（卡片操作）")
 ok(Array.isArray(plugin.auth?.methods) && plugin.auth.methods.length >= 2, "≥2 登录方式")
+ok(plugin.auth.methods.some((m) => m.label?.includes("隔离浏览器")), "隔离浏览器加号入口")
+ok(plugin.auth.methods.some((m) => m.label?.includes("国际站")), "国际站登录入口")
 ok(typeof plugin.provider?.models === "function", "provider.models")
 ok(plugin.provider?.id === "codearts", "provider id 不变（凭据按 id 存）")
 
@@ -42,6 +50,8 @@ ok(plugin.provider?.id === "codearts", "provider id 不变（凭据按 id 存）
 const cfg = {}
 plugin.config(cfg)
 ok(Object.keys(cfg.provider.codearts.models).length > 0, "config 未登录给静态模型")
+ok(Object.keys(cfg.provider.officeace?.models ?? {}).length > 0, "config 未登录给 OfficeAce 独立 provider 静态模型")
+ok(Object.keys(cfg.provider.officeace.models).every((id) => !id.startsWith("officeace-")), "OfficeAce 独立 provider 模型 id 无前缀")
 
 // 模型字段三处拼写 + 五类布尔
 const e = toModelEntry({ id: "x", name: "X", context: 100, output: 10, free: true })
@@ -73,5 +83,28 @@ for (const f of files) {
 const idx = readFileSync(join(root, "index.mjs"), "utf8")
 const refreshBody = idx.slice(idx.indexOf("async refresh("), idx.indexOf("methods:"))
 ok(!/type:\s*"success"/.test(refreshBody), "refresh 返回值不带 type:success")
+
+// 卡片操作恰 4 个（宿主硬截前 4 个）
+const withCards = await mod.CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: { cardActions: true } }, {})
+const usageShape = await withCards.auth.usage(async () => ({ type: "api", key: "" }))
+ok(Array.isArray(usageShape.actions) && usageShape.actions.length === 4, "usage.actions 恰 4 个")
+ok(["claim_daily", "refresh_quota", "rescue_credential", "doctor"].every((id) => usageShape.actions.some((a) => a.id === id)), "4 个动作 id 齐全")
+
+// UA 门禁：WAF 按 UA 判第三方客户端，必须显式固定官方 UA
+for (const rel of ["src/chat.mjs", "src/officeace.mjs"]) {
+  const s = readFileSync(join(root, rel), "utf8")
+  ok(/["']user-agent["']\s*[:,]/.test(s), `${rel} 显式设置 user-agent`)
+  ok(!/["']user-agent["']\s*:\s*["']magpie\//i.test(s), `${rel} 无 magpie/ UA`)
+}
+ok(!/user-agent["']?\s*[:,]\s*["']node\//i.test(idx), "入口无 node/ UA")
+
+// agent 桥接文件必须是对象导出（不是函数，避免被当第二个插件工厂）
+const agentMod = await import(pathToFileURL(join(root, "codearts.agent.js")).href)
+ok(agentMod.agent && typeof agentMod.agent === "object" && typeof agentMod.connect === "function", "codearts.agent.js 对象导出 + connect")
+
+// 面板与 locale 文件必须真实存在
+for (const rel of ["ui/panel.html", "ui/panel.js", "ui/panel.css", "locale/zh.json", "locale/en.json", "AGENTS.md", "CHECKLIST.md", "scripts/check-ua.mjs", "scripts/doctor.mjs"]) {
+  ok(readFileSync(join(root, rel), "utf8").length > 0, `交付文件存在 ${rel}`)
+}
 
 console.log(`check: ${n} assertions OK`)

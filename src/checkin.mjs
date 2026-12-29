@@ -11,6 +11,8 @@ import { stableCacheKey } from "./auth.mjs"
 import { dailyCampaigns, claimCampaign, confirmCampaign } from "./api.mjs"
 
 const CREDIT_DAYS = 30
+// 宿主 checkin 超时 20s：整条链共享 17s 预算，避免多活动串行撞死宿主
+const CHECKIN_BUDGET_MS = 17_000
 
 // 0.3.10：账本路径原来写死 ~/.config/magpie，忽略 MAGPIE_CONFIG_DIR（便携装机/
 // 多实例时写到别的实例目录）。与 oauth.mjs 的 configDir() 保持同一解析顺序。
@@ -28,12 +30,17 @@ function loadLedger(day, cred) {
   try {
     const raw = JSON.parse(readFileSync(ledgerFile(cred), "utf8"))
     if (raw?.day === day) {
-      return { day, claimed: Array.isArray(raw.claimed) ? raw.claimed : [], unconfirmed: Array.isArray(raw.unconfirmed) ? raw.unconfirmed : [] }
+      return {
+        day,
+        claimed: Array.isArray(raw.claimed) ? raw.claimed : [],
+        unconfirmed: Array.isArray(raw.unconfirmed) ? raw.unconfirmed : [],
+        auto: raw.auto === true,
+      }
     }
   } catch {
     // 首次/损坏：从空开始
   }
-  return { day, claimed: [], unconfirmed: [] }
+  return { day, claimed: [], unconfirmed: [], auto: false }
 }
 
 function saveLedger(state, cred) {
@@ -66,14 +73,32 @@ const sameCampaign = (a, b) => String(a?.campaignId) === String(b?.campaignId)
 /**
  * 跑一遍每日签到；返回 magpie checkin 的 outcome 形状，永不抛。
  */
-export async function runDailyCheckin(cred, fetcher = globalThis.fetch) {
+export function nextBeijingMidnightMs(day = beijingDay()) {
+  return Date.parse(`${day}T00:00:00+08:00`) + 86_400_000
+}
+
+/** 活动项是否需要用户手动操作（实名/学生认证/OA 重新接入等）。 */
+export function actionRequiredOf(items) {
+  return (items ?? []).some((it) => {
+    const text = `${it?.status ?? ""} ${it?.message ?? ""} ${it?.title ?? ""}`
+    return /需要认证|实名认证|学生认证|重新接入|需要手动|需先激活/.test(text)
+  })
+}
+
+export async function runDailyCheckin(cred, fetcher = globalThis.fetch, { auto = false, budgetMs = CHECKIN_BUDGET_MS, actionRequired = false } = {}) {
   const day = beijingDay()
   const ledger = loadLedger(day, cred)
+  const until = nextBeijingMidnightMs(day)
+  if (auto && ledger.auto === true) return { outcome: "done", message: "今日已自动签到", until }
+  if (auto) ledger.auto = true
+  const deadline = Date.now() + budgetMs
+  const slice = () => Math.max(1_000, Math.min(20_000, deadline - Date.now()))
+  const expired = () => Date.now() >= deadline
 
-  const listed = await dailyCampaigns(cred, fetcher)
+  const listed = await dailyCampaigns(cred, fetcher, { timeoutMs: slice() })
   if (listed.error) return { outcome: "failed", message: listed.error }
   const items = listed.items
-if (!items.length) return { outcome: "inactive", message: "当前没有可领取的活动（签到已领或需要认证）" }
+  if (!items.length) return { outcome: "inactive", message: "当前没有可领取的活动（签到已领或需要认证）", until }
 
   const parts = []
   let granted = 0
@@ -81,6 +106,11 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
   let outcome = "done"
 
   for (const item of items) {
+    if (expired()) {
+      parts.push("签到超时（17s 预算用尽），剩余项稍后重试")
+      outcome = "failed"
+      break
+    }
     const campaignId = item?.campaignId
     if (campaignId === undefined || campaignId === null || campaignId === "") {
       parts.push("活动缺少 campaignId")
@@ -94,7 +124,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
 
     // 上游说已领取（含昨天确认失败、今天仍是 CLAIMED 的）→ 补确认
     if (isClaimedToday(item) && !ledger.claimed.includes(String(campaignId))) {
-      const ok = await confirmCampaign(cred, campaignId, fetcher)
+      const ok = await confirmCampaign(cred, campaignId, fetcher, { timeoutMs: slice() })
       if (ok) {
         ledger.claimed.push(String(campaignId))
         parts.push(`签到补确认`)
@@ -111,7 +141,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
       continue
     }
 
-    const claimed = await claimCampaign(cred, campaignId, fetcher)
+    const claimed = await claimCampaign(cred, campaignId, fetcher, { timeoutMs: slice() })
     if (!claimed.ok) {
       parts.push(`领取失败：${claimed.message}`)
       outcome = "failed"
@@ -119,7 +149,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
     }
     const benefitId = claimed.data?.benefit?.id ?? claimed.data?.benefitId ?? claimed.data?.id ?? null
     if (benefitId !== null && benefitId !== undefined) {
-      const confirmed = await confirmCampaign(cred, campaignId, fetcher)
+      const confirmed = await confirmCampaign(cred, campaignId, fetcher, { timeoutMs: slice() })
       if (!confirmed) {
         ledger.unconfirmed.push(String(campaignId))
         parts.push("领取后确认失败（积分待确认）")
@@ -138,5 +168,11 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
   if (outcome === "failed" && !message.includes("失败")) {
     // 有失败项但文案没带失败字样：补一个可读标记
   }
-  return { outcome: granted > 0 ? "claimed" : outcome, message }
+  const needsAction =
+    actionRequired && outcome !== "claimed" && (actionRequiredOf(items) || /需要认证|实名认证|学生认证|重新接入|需先激活|先通过触发接口激活/.test(message))
+  return {
+    outcome: needsAction ? "action_required" : granted > 0 ? "claimed" : outcome,
+    message,
+    until,
+  }
 }
