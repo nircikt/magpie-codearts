@@ -263,13 +263,22 @@ function readRefreshCache(path, inputCred = null) {
 
 /** 跨刷新稳定的账号键：access_key_id 每次续期都会换（HSTA… 轮换），
  *  不能拿它做「最新凭据」指针的键，否则滞后实例永远找不到。session_id 跨刷新不变。 */
-function stableKeyOf(cred) {
+export function stableCacheKey(cred) {
   return String(cred?.session_id || accountIdentityOf(cred).id || cred?.access_key_id || "")
 }
 
-function writeNewerPointer(path, cred, inputCred) {
+function stableKeyOf(cred) {
+  return stableCacheKey(cred)
+}
+
+function rotationSeqOf(c) {
+  const n = Number(c?.rotation_seq ?? c?.rotationSeq)
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
+}
+
+function writeNewerPointer(path, cred, inputCred, seq = rotationSeqOf(cred)) {
   const prev = readJsonSafe(path)?.cred
-  if (!newerRescueCandidate(cred, prev, inputCred)) return
+  if (!newerRescueCandidate(cred, prev, inputCred, seq)) return
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
   writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
@@ -280,13 +289,20 @@ function writeNewerPointer(path, cred, inputCred) {
 function writeRefreshCache(path, cred, inputCred) {
   try {
     mkdirSync(dirname(path), { recursive: true })
-    const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
-    writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
-    renameSync(tmp, path)
     const stable = stableKeyOf(cred)
+    const durablePath = stable ? join(durableDirOf(), `codearts-credential-${refreshKeyOf(stable)}.json`) : ""
+    const seq = Math.max(
+      rotationSeqOf(readJsonSafe(path)?.cred),
+      rotationSeqOf(durablePath ? readJsonSafe(durablePath)?.cred : null),
+      rotationSeqOf(inputCred),
+    ) + 1
+    const next = { ...cred, rotation_seq: seq }
+    const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+    writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred: next }), { mode: 0o600 })
+    renameSync(tmp, path)
     if (stable) {
       const cur = join(dirname(path), `codearts-current-${refreshKeyOf(stable)}.json`)
-      writeNewerPointer(cur, cred, inputCred)
+      writeNewerPointer(cur, next, inputCred, seq)
     }
   } catch {
     // 缓存写不进去只是少一次复用，不影响刷新本身
@@ -296,11 +312,14 @@ function writeRefreshCache(path, cred, inputCred) {
   if (stable) {
     const durable = join(durableDirOf(), `codearts-credential-${refreshKeyOf(stable)}.json`)
     const prev = readJsonSafe(durable)?.cred
-    if (newerRescueCandidate(cred, prev, inputCred)) {
-      if (!writeJsonAtomic(durable, { at: Date.now(), cred })) {
+    const seq = Math.max(rotationSeqOf(prev), rotationSeqOf(inputCred)) + 1
+    const next = { ...cred, rotation_seq: seq }
+    if (newerRescueCandidate(next, prev, inputCred, seq)) {
+      if (!writeJsonAtomic(durable, { at: Date.now(), cred: next })) {
         throw new Error(`CodeArts 耐用救援账本写入失败: ${durable}`)
       }
     }
+    cred.rotation_seq = seq
   }
 }
 
@@ -344,10 +363,14 @@ function expiryOf(c) {
 }
 
 /** 只有真正成功换出下一代、且 expiry 单调更新时才写救援账本。 */
-function newerRescueCandidate(c, prev, inputCred) {
+function newerRescueCandidate(c, prev, inputCred, seq = rotationSeqOf(c)) {
   if (!c?.security_token || !newerRescue(c, inputCred)) return false
   if (!prev) return true
   if (prev.security_token === c.security_token) return false
+  const cSeq = seq || rotationSeqOf(c)
+  const prevSeq = rotationSeqOf(prev)
+  if (cSeq > prevSeq) return true
+  if (prevSeq > cSeq) return false
   const cExp = expiryOf(c)
   const prevExp = expiryOf(prev)
   return cExp > prevExp
@@ -360,14 +383,31 @@ function newerRescue(c, cred) {
     (c.session_id || accountIdentityOf(c).id || c.access_key_id) === stableKeyOf(cred)
 }
 
+/** 候选是否真比当前凭据更新：同到期时靠 rotation_seq 区分两代，杜绝旧 token 回流。 */
+function newerGeneration(candidate, current) {
+  const cSeq = rotationSeqOf(candidate)
+  const curSeq = rotationSeqOf(current)
+  if (cSeq && curSeq) return cSeq > curSeq
+  if (cSeq) return true
+  if (curSeq) return false
+  return expiryOf(candidate) > expiryOf(current)
+}
+
 function validRescue(c, cred) {
-  return newerRescue(c, cred)
+  if (!newerRescue(c, cred)) return false
+  // 过期账本仍可救回（refresh_token 一次性，access 过期不等于令牌失效）；
+  // 只有双方都有 rotation_seq 时才代数比对，杜绝旧代账本盖掉新代凭据。
+  const cSeq = rotationSeqOf(c)
+  const curSeq = rotationSeqOf(cred)
+  if (cSeq && curSeq) return cSeq > curSeq
+  if (curSeq && !cSeq) return false
+  return true
 }
 
 function newerOf(a, b) {
   if (!a) return b
   if (!b) return a
-  return expiryOf(b) > expiryOf(a) ? b : a
+  return newerGeneration(b, a) ? b : a
 }
 
 /** 滞后实例救援：旧 token 被判死时，从耐用账本 / 缓存 / 账号库（含备份）找同账号最新凭据。 */

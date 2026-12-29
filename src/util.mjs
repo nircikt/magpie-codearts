@@ -59,7 +59,24 @@ export function beijingDay(ms = Date.now()) {
   return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
 }
 
-export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** 可中断 sleep：宿主取消时立即 499，不再白等退避/轮询定时器。 */
+export function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const cancelled = () => Object.assign(new Error("请求已取消"), { status: 499, signIn: "kept" })
+    if (signal?.aborted) return reject(cancelled())
+    const detach = () => signal?.removeEventListener?.("abort", onAbort)
+    const onAbort = () => {
+      clearTimeout(timer)
+      detach()
+      reject(cancelled())
+    }
+    const timer = setTimeout(() => {
+      detach()
+      resolve()
+    }, ms)
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+  })
+}
 
 /** 日志通道（无则静默）。 */
 export function makeLogger(client, service) {

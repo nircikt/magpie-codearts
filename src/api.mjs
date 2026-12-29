@@ -1,6 +1,7 @@
 // src/api.mjs —— CodeArts 上游端点与签名请求（自研实现）
 import { utf8 } from "./util.mjs"
 import { signRequestHuawei } from "./sign.mjs"
+import { stableCacheKey } from "./auth.mjs"
 
 export const SNAP_HOST = "https://snap-access.cn-north-4.myhuaweicloud.com"
 export const OPENGW_HOST = "https://opengw.developer.huaweicloud.com"
@@ -189,9 +190,10 @@ const r = await signedRequest(cred, "POST", BENEFIT_CLAIM_URL, "{}", { fetcher }
 
 /** 免费 token 池余额（GET /api/v1/user/tokens/balance）；读不到给 undefined。
  * 60s 缓存：usage() 每次读卡都问一遍余额是白跑往返（额度变化以分钟计）。 */
-const benefitBalanceCache = new Map() // ak -> { at, value }
+const benefitBalanceCache = new Map() // stableKey -> { at, value }
 export async function benefitBalance(cred, fetcher = globalThis.fetch) {
-  const key = String(cred?.access_key_id ?? "")
+  const key = stableCacheKey(cred)
+  if (!key) return undefined
   const hit = benefitBalanceCache.get(key)
   if (hit && Date.now() - hit.at < 60_000) return hit.value
   try {

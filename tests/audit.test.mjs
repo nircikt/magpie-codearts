@@ -306,7 +306,7 @@ test("空闲看门狗只认真实数据帧：keepalive 注释不续期", async (
   const stream = new ReadableStream({
     start(c) {
       c.enqueue(new TextEncoder().encode(first))
-      // 之后只发心跳注释，不发数据�� → 看门狗必须触发
+  // 之后只发心跳注释，不发数据帧 → 看门狗必须触发
       const iv = setInterval(() => { try { c.enqueue(new TextEncoder().encode(": keepalive\n\n")) } catch { clearInterval(iv) } }, 50)
       setTimeout(() => clearInterval(iv), 3000)
     },
@@ -402,15 +402,13 @@ test("refreshOnce：同进程并发只打一次 STS（进程内单飞）", async
   })
 })
 
-test("auth.refresh：网络抖动/限流返回 kept，不把好好账号标退出", async (t) => {
+test("auth.refresh：网络抖动/限流抛 kept 错误（不走 renewed 误清 lapsed，且带退避）", async (t) => {
   await withTempCache(t, async () => {
     const cred = { ...testCred(), expires_at: new Date(Date.now() - 1000).toISOString() }
     const record = { type: "oauth", access: JSON.stringify(cred), refresh: cred.refresh_token, expires: Date.now() - 1000 }
     const fetcher = async () => { throw new Error("fetch failed: ECONNRESET") }
     const plugin = await CodeArtsPlugin({ client: { app: { log: async () => {} } }, magpie: null }, { fetch: fetcher })
-    const out = await plugin.auth.refresh(record)
-    assert.equal(out.signIn, "kept")
-    assert.ok(/暂失败/.test(out.error))
+    await assert.rejects(plugin.auth.refresh(record), (e) => e.signIn === "kept" && e.retryAfter === 30 && /暂失败/.test(e.message))
   })
 })
 

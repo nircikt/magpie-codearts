@@ -110,7 +110,7 @@ export function persistOAuthCredential(token, codeVerifier, privateKeyJwk, provi
 }
 
 /** 回调拿到的凭据落盘：magpie 登录时插件实例会重建，内存 promise 不可靠。 */
-export function writePendingOAuth(token, keyPair, codeVerifier, port) {
+export function writePendingOAuth(token, keyPair, codeVerifier, port, ticketId) {
   try {
     const sessionId = randomSessionSeed()
     // 原子写：回调可能在本函数写文件期间读 pending，非原子写会读到空/半截 JSON，
@@ -121,6 +121,7 @@ export function writePendingOAuth(token, keyPair, codeVerifier, port) {
       codeVerifier,
       port,
       sessionId,
+      ticketId,
       at: Date.now(),
     })
     persistOAuthCredential(token, codeVerifier, keyPair.privateKeyJwk, "codearts", sessionId)
@@ -130,18 +131,25 @@ export function writePendingOAuth(token, keyPair, codeVerifier, port) {
 }
 
 /** 读最近一次成功的 OAuth 结果（10 分钟内），失败给 null。 */
-export function readPendingOAuth(maxAgeMs = 600_000) {
+export function readPendingOAuth(maxAgeMs = 600_000, expectedTicket) {
   try {
     const p = JSON.parse(readFileSync(PENDING_FILE(), "utf8"))
     if (!p?.token?.credentials || Date.now() - p.at > maxAgeMs) return null
+    if (expectedTicket && p.ticketId && p.ticketId !== expectedTicket) return null
     return p
   } catch {
     return null
   }
 }
 
-export function clearPendingOAuth() {
-  try { unlinkSync(PENDING_FILE()) } catch { /* ignore */ }
+export function clearPendingOAuth(expectedTicket) {
+  try {
+    if (expectedTicket) {
+      const p = JSON.parse(readFileSync(PENDING_FILE(), "utf8"))
+      if (p?.ticketId && p.ticketId !== expectedTicket) return
+    }
+    unlinkSync(PENDING_FILE())
+  } catch { /* ignore */ }
 }
 
 /** 授权页 URL（参数与官方 IDE 一致）。 */
@@ -234,7 +242,7 @@ export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fe
     void exchangeAuthorizationCode(code, pkce.codeVerifier, port, keyPair, fetcher)
       .then((token) => {
         // 落盘 + settle：magpie 的 callback 可能在插件重建后调用
-        writePendingOAuth(token, keyPair, pkce.codeVerifier, port)
+        writePendingOAuth(token, keyPair, pkce.codeVerifier, port, ticketId)
         // 307 跳回 portal 完成 SSO —— 必须等浏览器拿到这个跳转
         res.writeHead(307, { Location: buildPortalResultUrl(true, station) }).end()
         settle.resolve({ token, keyPair, codeVerifier: pkce.codeVerifier })
@@ -261,5 +269,5 @@ export async function startOAuthFlow({ station = STATIONS.mainland, fetcher = fe
   }
   done.catch(() => {}).finally(close)
 
-  return { port, loginUrl: buildAuthorizeUrl(port, pkce, ticketId, station), done, close }
+  return { port, ticketId, loginUrl: buildAuthorizeUrl(port, pkce, ticketId, station), done, close }
 }

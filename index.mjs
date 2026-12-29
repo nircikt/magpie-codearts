@@ -6,7 +6,7 @@
 // 协议事实（端点 / 签名算法 / 凭据字段）来自厂商协议本身；代码为本仓库
 // 自研实现，不依赖上游插件。
 
-import { credentialOf, credentialFromTokenResponse, refreshOnce, accountIdentityOf, persistCredential, sessionIdsOf } from "./src/auth.mjs"
+import { credentialOf, credentialFromTokenResponse, refreshOnce, accountIdentityOf, persistCredential, sessionIdsOf, stableCacheKey } from "./src/auth.mjs"
 import { keyPairFromStoredJwk } from "./src/crypto.mjs"
 import { readUsage, clearUsageCache } from "./src/usage.mjs"
 import { runDailyCheckin } from "./src/checkin.mjs"
@@ -168,7 +168,12 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
   const readJsonCache = (file) => {
     try {
       const j = JSON.parse(readFileSync(file, "utf8"))
-      return j && typeof j === "object" && !Array.isArray(j) ? j : {}
+      if (!j || typeof j !== "object" || Array.isArray(j)) return {}
+      // 清掉过期/多余的账号槽：AK 轮换会不断产生新键，不清理会膨胀成 66 键 800KB+
+      const now = Date.now()
+      const entries = Object.entries(j).filter(([, v]) => !v || !Number.isFinite(Number(v?.until)) || Number(v.until) > now)
+      entries.sort((a, b) => Number(a[1]?.until ?? 0) - Number(b[1]?.until ?? 0))
+      return Object.fromEntries(entries.slice(-64))
     } catch {
       return {}
     }
@@ -184,31 +189,40 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
     }
   }
   const benefitFile = () => cacheFileOf("codearts-benefit.json")
+  const benefitInflight = new Map()
   const benefitUsable = async (cred) => {
-    const key = String(cred?.access_key_id ?? "")
+    const key = stableCacheKey(cred)
     if (!key) return false
     const day = beijingDay()
     const all = readJsonCache(benefitFile())
     const cur = all[key]
     if (cur && cur.day === day && Date.now() < Number(cur.until ?? 0)) return cur.ok === true
-
-    const state = { day, ok: false, until: Date.now() + BENEFIT_FAIL_TTL_MS }
-    try {
-      const result = await claimBenefit(cred, hostFetch)
-      state.ok = result.ok === true
-      if (!state.ok) {
-        // 领取失败但池子里还有余额（今天已经领过）时照样可用
-        const bf = await benefitBalance(cred, hostFetch).catch(() => undefined)
-        if (bf && bf.balance > 0) state.ok = true
-        else log("info", `CodeArts 免费额度不可用（${result.code} ${result.message}），本次不走 benefit 通道`)
+    if (benefitInflight.has(key)) return benefitInflight.get(key)
+    const task = (async () => {
+      const fresh = readJsonCache(benefitFile())
+      const again = fresh[key]
+      if (again && again.day === day && Date.now() < Number(again.until ?? 0)) return again.ok === true
+      const state = { day, ok: false, until: Date.now() + BENEFIT_FAIL_TTL_MS }
+      try {
+        const result = await claimBenefit(cred, hostFetch)
+        state.ok = result.ok === true
+        if (!state.ok) {
+          // 领取失败但池子里还有余额（今天已经领过）时照样可用
+          const bf = await benefitBalance(cred, hostFetch).catch(() => undefined)
+          if (bf && bf.balance > 0) state.ok = true
+          else log("info", `CodeArts 免费额度不可用（${result.code} ${result.message}），本次不走 benefit 通道`)
+        }
+        if (state.ok) state.until = Date.now() + BENEFIT_OK_TTL_MS
+      } catch (e) {
+        log("info", `CodeArts benefit 检查失败：${e?.message ?? e}`)
       }
-      if (state.ok) state.until = Date.now() + BENEFIT_OK_TTL_MS
-    } catch (e) {
-      log("info", `CodeArts benefit 检查失败：${e?.message ?? e}`)
-    }
-    all[key] = state
-    writeJsonCache(benefitFile(), all)
-    return state.ok
+      const latest = readJsonCache(benefitFile())
+      latest[key] = state
+      writeJsonCache(benefitFile(), latest)
+      return state.ok
+    })().finally(() => benefitInflight.delete(key))
+    benefitInflight.set(key, task)
+    return task
   }
   // 账号无权调用的模型（TM.000010051 / APIG.0101）记 6 小时，别让目录继续推销它们。
   // magpie 每个请求都会冷启动插件宿主，内存 Map 跨实例不共享 —— 必须落盘。
@@ -220,7 +234,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
     const code = String(diag?.vendorCode ?? "")
     const message = String(diag?.vendorMessage ?? "")
     if (!/TM\.000010051|APIG\.0101|does not exist|无权调用/i.test(`${code} ${message}`)) return
-    const key = String(cred?.access_key_id ?? "")
+    const key = stableCacheKey(cred)
     if (!key) return
     const all = loadUnavailable()
     const map = all[key] ?? {}
@@ -230,7 +244,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
     log("info", `CodeArts ${model} 不可用（${code || "?"} ${message.slice(0, 60)}），6 小时内不再列出`)
   }
   const filterUnavailable = (cred, catalog) => {
-    const map = loadUnavailable()[String(cred?.access_key_id ?? "")]
+    const map = loadUnavailable()[stableCacheKey(cred)]
     if (!map || typeof map !== "object") return catalog
     const now = Date.now()
     const out = {}
@@ -257,7 +271,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
   const catalogFile = () => cacheFileOf("codearts-catalog.json")
   const catalogInflight = new Map()
   const readCatalog = (cred, auth) => {
-    const key = String(cred?.access_key_id ?? "")
+    const key = stableCacheKey(cred)
     const all = readJsonCache(catalogFile())
     const hit = all[key]
     if (hit && hit.models && Date.now() < Number(hit.until ?? 0)) return Promise.resolve(hit.models)
@@ -302,8 +316,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
             merged[k] = toModelEntry({ id: k, name: `OfficeAce · ${m.name}`, context: m.context, output: m.output })
           }
         }
-        all[key] = { until: Date.now() + okTtl, models: merged }
-        writeJsonCache(catalogFile(), all)
+        const latest = readJsonCache(catalogFile())
+        latest[key] = { until: Date.now() + okTtl, models: merged }
+        writeJsonCache(catalogFile(), latest)
         return merged
       } finally {
         catalogInflight.delete(key)
@@ -358,7 +373,9 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               ? await readIdeCredential(ideStatePath(process.platform, process.env, homedir()))
               : await readDesktopCredential(desktopStorePath(process.env, process.platform))
             if (!read.cred || expiresMsOf(read.cred) <= Date.now()) {
-              return { signIn: "kept", error: `本机 ${cred.source} 登录尚未续期，请打开对应客户端后重试` }
+              throw Object.assign(new Error(`本机 ${cred.source} 登录尚未续期，请打开对应客户端后重试`), {
+                signIn: "kept", retryAfter: 30, diag: { kind: "local_not_renewed" },
+              })
             }
             next = { ...read.cred, refresh_token: "", source: cred.source }
           } else {
@@ -371,7 +388,10 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
           // 宿主对 auth.refresh 返回的任何对象都会发 signIn "renewed" 并误清 lapsed 告警，
           // 也不走 retryAfter 退避；throw signIn:"kept" 才会按退避重试且不误报成功。
           if (e?.signIn === "expired" || e?.code === "CODEARTS_DEAD_TOKEN") throw e
-          return { signIn: "kept", error: `CodeArts 续期暂失败：${e?.message ?? e}` }
+          // 任何 kept 都必须 throw：返回对象会被宿主当 renewed 误清 lapsed 告警且不退避
+          throw Object.assign(new Error(`CodeArts 续期暂失败：${e?.message ?? e}`), {
+            signIn: "kept", retryAfter: 30, diag: { kind: "refresh_transient" },
+          })
         }
         clearUsageCache()
         const identity = accountIdentityOf(next)
@@ -397,13 +417,14 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
               async callback() {
                 try {
                   const done = flow?.result ?? flow?.done
-                  let pending = readPendingOAuth()
+                  const ticketId = flow?.ticketId
+                  let pending = readPendingOAuth(600_000, ticketId)
                   let outcome
                   if (done) {
                     // 先等回调服务器落盘（writePendingOAuth 在 settle.resolve 之前），再读 pending，
                     // 避免「callback 先于 pending 写盘」导致另起一枚 session_id。
                     outcome = await done
-                    const fresh = readPendingOAuth()
+                    const fresh = readPendingOAuth(600_000, ticketId)
                     if (fresh?.token?.credentials?.access_key_id === outcome.token?.credentials?.access_key_id &&
                         fresh?.token?.refresh_token === outcome.token?.refresh_token) pending = fresh
                   } else if (!pending) {
@@ -420,7 +441,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                   const cred = credentialFromTokenResponse(
                     token, codeVerifier, keyPair, samePending ? pending.sessionId : undefined,
                   )
-                  if (samePending) clearPendingOAuth()
+                  if (samePending) clearPendingOAuth(ticketId)
                   const identity = accountIdentityOf(cred)
                   clearUsageCache()
                   return {
@@ -540,7 +561,7 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
             const rawModel = typeof parsed?.model === "string" ? parsed.model.replace(/^codearts\//, "") : ""
             if (rawModel.startsWith("officeace-")) {
               parsed.model = rawModel.slice("officeace-".length)
-              // 强制思考模型不接�� disabled，用 low 档省 token
+              // 强制思考模型不接受 disabled，用 low 档省 token
               if (parsed.reasoning_effort === undefined) parsed.reasoning_effort = "low"
               if (parsed.thinking === undefined) parsed.thinking = { type: "enabled" }
               const oaCred0 = officeAceCredentialOf(auth) ?? readLegacyOaCredential()
@@ -567,7 +588,8 @@ export const CodeArtsPlugin = async ({ client, magpie } = {}, options = {}) => {
                 // 续期写回要带上刚补到的 Basic 对子：否则会把上一步写进记录的对子抹掉，
                 // 下次冷启动又得白跑一次 CLAW。合并基准取宿主最新记录，不用请求开头的旧快照。
                 const pairChanged = hydrated.model_app_key && officeAceCredentialOf(latest)?.model_app_key !== hydrated.model_app_key
-                if (!reused || pairChanged || next.security_token !== cred.security_token) {
+                const staleWriteback = latest.refresh && auth.refresh && latest.refresh !== auth.refresh
+                if ((!reused || pairChanged || next.security_token !== cred.security_token) && !staleWriteback) {
                   await persistCredential(client, {
                     ...latest,
                     ...recordOf(next),

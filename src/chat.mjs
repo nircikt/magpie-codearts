@@ -43,7 +43,7 @@ export const IDLE_STREAM_MS = (() => {
   return Number.isFinite(n) && n > 0 ? n : 60_000
 })()
 
-/** 连接阶段超时：只保「等响应头」，响应头一到就清掉（���能连长流一起掐）。 */
+/** 连接阶段超时：只保「等响应头」，响应头一到就清掉（可能连长流一起掐）。 */
 export const CONNECT_TIMEOUT_MS = 30_000
 
 /** 签名返回的 Map → 可发送的 Headers（去掉 host，补会话头）。 */
@@ -91,7 +91,7 @@ export function reshapeChatBody(parsed, { thinking = true } = {}) {
     if (typeof body[k] === "number" && body[k] > MAX_OUTPUT_TOKENS) body[k] = MAX_OUTPUT_TOKENS
   }
   // 网关只认 max_tokens：OpenAI 新参数 max_completion_tokens 直接透传会 400 unknown param，
-  // 归一到 max_tokens（调��方没写 max_tokens 时），否则删掉
+// 归一到 max_tokens（调用方没写 max_tokens 时），否则删掉
   if (typeof body.max_completion_tokens === "number") {
     if (typeof body.max_tokens !== "number") body.max_tokens = body.max_completion_tokens
     delete body.max_completion_tokens
@@ -344,6 +344,8 @@ export function isNotMultimodalError(err) {
 
 /** 厂商错误 → HTTP 状态（403 让宿主别在同一账号上反复重试）。 */
 export function statusForVendorError(err) {
+  // 内容审核（InferHub.ModelArts.81011.403）是请求内容问题，换账号/重试无意义 → 400 kept
+  if (isContentFilter(`${err?.code ?? ""} ${err?.message ?? ""}`)) return 400
   if (isPermissionError(err)) return 403
   if (isNotPublishedError(err)) return 502
   if (isNotMultimodalError(err)) return 400
@@ -387,11 +389,15 @@ function applyFrame(stats, json) {
   const choice = Array.isArray(json?.choices) ? json.choices[0] : null
   if (!choice) return false
   const delta = choice.delta ?? {}
-  if (delta.content) stats.contentBytes += String(delta.content).length
-  if (delta.reasoning_content) stats.reasoningBytes += String(delta.reasoning_content).length
-  if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) stats.toolCalls += delta.tool_calls.length
+  const content = typeof delta.content === "string" ? delta.content : ""
+  const reasoning = typeof delta.reasoning_content === "string" ? delta.reasoning_content : ""
+  const tools = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+  if (content) stats.contentBytes += content.length
+  if (reasoning) stats.reasoningBytes += reasoning.length
+  if (tools.length) stats.toolCalls += tools.length
   if (choice.finish_reason) stats.finish = choice.finish_reason
-  return true
+  // 只有 role / finish_reason 的首帧不算「有意义内容」：否则 0B 空回复会冒充成功。
+  return Boolean(content || reasoning || tools.length)
 }
 
 /**
@@ -582,7 +588,11 @@ export async function guardUpstreamStream(res, { model, firstFrameMs = FIRST_FRA
     },
   })
 
-  return { response: new Response(stream, { status: res.status, headers: res.headers }), stats }
+  // 读/缓冲过上游 body 后重建 Response，必须删压缩与定长头（U2）
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  return { response: new Response(stream, { status: res.status, headers }), stats }
 }
 
 /** 400 里点名哪个参数不被接受 → 要删的键（没有就返回 null）。 */
@@ -751,11 +761,14 @@ export async function sendChat({
         res = await fetcher(url, { method: "POST", headers, body: payload, redirect: "error", signal: ctl.signal })
       } finally {
         clearTimeout(timer)
+        signal?.removeEventListener?.("abort", onAbort)
       }
       if (res.ok || attempt >= 5) break
       const text = await res.clone().text().catch(() => "")
       if (!SESSION_LIMIT_RE.test(text)) break
-      await sleep(Math.min(15_000, sessionRetryDelayMs(attempt)))
+      // 有后备候选时立刻透传 429 让宿主换号，不再干等最多 30s
+      if (fallback) break
+      await sleep(Math.min(15_000, sessionRetryDelayMs(attempt)), signal)
     }
     if (res.ok) return { res }
     return { res, text: await res.text().catch(() => ""), retryAfter: res.headers.get("retry-after") }
@@ -799,7 +812,7 @@ export async function sendChat({
   // 去掉那个参数重发一次 —— 总比让整条请求失败好（上游同样兜底）。
   let chatBody = body
   // 调用方要 usage：OpenAI 协议默认不发，必须显式 include_usage（宿主计费/显示依赖它）；
-  // 非流式折叠同样依赖末帧 usage���所以两种形态都注入
+  // 非流式折叠同样依赖末帧 usage，所以两种形态都注入
   if (chatBody.stream_options === undefined) {
     chatBody = { ...chatBody, stream_options: { include_usage: true } }
   }

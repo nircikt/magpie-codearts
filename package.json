@@ -1,6 +1,6 @@
 {
   "name": "magpie-codearts",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "magpie / OpenCode provider plugin for Huawei Cloud CodeArts + OfficeAce (AgentArts/MaaS), one card: OAuth sign-in (PKCE + DPoP + STS), signed chat forwarding, model catalog, credit windows and daily check-in.",
   "type": "module",
   "main": "./index.mjs",
@@ -10,6 +10,9 @@
     "opencode.mjs",
     "opencode2.mjs",
     "src",
+    "scripts",
+    "tests",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE"
   ],
@@ -31,6 +34,13 @@
   },
   "magpie": {
     "name": "CodeArts",
+    "providers": {
+      "codearts": {
+        "id": "codearts",
+        "name": "CodeArts",
+        "website": "https://developer.huaweicloud.com/product/codearts"
+      }
+    },
     "summary": {
       "en": "Huawei Cloud CodeArts + OfficeAce: one card, OAuth sign-in, signed chat, credits and daily check-in.",
       "zh": "华为云 CodeArts + OfficeAce 合一张卡：浏览器登录、签名转发、积分余额与每日签到。"

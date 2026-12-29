@@ -1,11 +1,11 @@
 # magpie-codearts
 
-Huawei Cloud **CodeArts** + **OfficeAce** provider plugin for magpie 0.1.6157. One card: browser sign-in, signed chat forwarding, model catalog, credit windows and daily check-in. No MCP tools.
+Huawei Cloud **CodeArts** + **OfficeAce** provider plugin for magpie 0.1.7905. One card: browser sign-in, signed chat forwarding, model catalog, credit windows and daily check-in. No MCP tools.
 
 Install (authoritative spec):
 
 ```powershell
-magpie plugin add github:nircikt/magpie-codearts#v0.3.14
+magpie plugin add github:nircikt/magpie-codearts#v0.3.18
 magpie provider on codearts
 ```
 

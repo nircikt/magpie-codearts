@@ -254,7 +254,7 @@ function writeMaasDisk(key, info) {
 export async function withMaas(cred, fetcher = globalThis.fetch, { force = false } = {}) {
   if (cred.model_app_key && !force) return cred
   const identity = cred.session_id || cred.access_key_id
-  // 落盘键也用稳定键：ak 每次续期轮换���按 ak 键会让续期后缓存全 miss、白跑 CLAW
+  // 落盘键也用稳定键：ak 每次续期轮换，按 ak 键会让续期后缓存全 miss、白跑 CLAW
   const diskKey = String(identity)
   if (!force) {
     const hit = maasCache.get(identity)

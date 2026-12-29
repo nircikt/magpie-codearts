@@ -117,6 +117,9 @@ function ideCredentialFromValue(value) {
       security_token: token,
       ...(expires ? { expires_at: new Date(expires).toISOString() } : {}),
       domain_id: domainId,
+      // 让 accountIdentityOf() 得到稳定身份：否则本机登录 id=""，
+      // 多账号去重/缓存键/救援账本都会退到每次续期都变的 AK。
+      user_id: domainId,
       station,
       source: IDE_SOURCE,
     },
@@ -340,6 +343,7 @@ export function desktopCredentialFromSession(stored) {
       ...(expires ? { expires_at: new Date(expires).toISOString() } : {}),
       ...(sessionId ? { session_id: sessionId } : {}),
       domain_id: domainId,
+      user_id: domainId,
       station,
       source: DESKTOP_SOURCE,
     },

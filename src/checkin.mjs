@@ -7,22 +7,26 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { beijingDay } from "./util.mjs"
+import { stableCacheKey } from "./auth.mjs"
 import { dailyCampaigns, claimCampaign, confirmCampaign } from "./api.mjs"
 
 const CREDIT_DAYS = 30
 
 // 0.3.10：账本路径原来写死 ~/.config/magpie，忽略 MAGPIE_CONFIG_DIR（便携装机/
 // 多实例时写到别的实例目录）。与 oauth.mjs 的 configDir() 保持同一解析顺序。
-function ledgerFile() {
+function ledgerFile(cred) {
+  // 按账号分槽：两个账号同一天签到不能共用一份账本（原来 RMW 会互相覆盖已确认记录）
+  const key = stableCacheKey(cred)
+  const suffix = key ? `-${key.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40)}` : ""
   return (
     process.env.MAGPIE_CODEARTS_LEDGER ||
-    join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), "codearts-checkins.json")
+    join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), `codearts-checkins${suffix}.json`)
   )
 }
 
-function loadLedger(day) {
+function loadLedger(day, cred) {
   try {
-    const raw = JSON.parse(readFileSync(ledgerFile(), "utf8"))
+    const raw = JSON.parse(readFileSync(ledgerFile(cred), "utf8"))
     if (raw?.day === day) {
       return { day, claimed: Array.isArray(raw.claimed) ? raw.claimed : [], unconfirmed: Array.isArray(raw.unconfirmed) ? raw.unconfirmed : [] }
     }
@@ -32,12 +36,12 @@ function loadLedger(day) {
   return { day, claimed: [], unconfirmed: [] }
 }
 
-function saveLedger(state) {
+function saveLedger(state, cred) {
   // 0.3.10：改成原子替换。旧写法直接覆盖账本文件，进程在写一半时被杀（magpie
   // 退出、装机重启）会留下半截 JSON，下次 loadLedger 解析失败 → 当天已领取
   // 记录全部丢失 → 重复 POST claim。
   try {
-    const path = ledgerFile()
+    const path = ledgerFile(cred)
     mkdirSync(dirname(path), { recursive: true })
     const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
     try {
@@ -64,7 +68,7 @@ const sameCampaign = (a, b) => String(a?.campaignId) === String(b?.campaignId)
  */
 export async function runDailyCheckin(cred, fetcher = globalThis.fetch) {
   const day = beijingDay()
-  const ledger = loadLedger(day)
+  const ledger = loadLedger(day, cred)
 
   const listed = await dailyCampaigns(cred, fetcher)
   if (listed.error) return { outcome: "failed", message: listed.error }
@@ -129,7 +133,7 @@ if (!items.length) return { outcome: "inactive", message: "当前没有可领取
     parts.push(`${item.title ?? "签到"}${credit > 0 ? ` +${credit} 积分` : ""}`)
   }
 
-  saveLedger({ ...ledger, day })
+  saveLedger({ ...ledger, day }, cred)
   const message = parts.join("；")
   if (outcome === "failed" && !message.includes("失败")) {
     // 有失败项但文案没带失败字样：补一个可读标记

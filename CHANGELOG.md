@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.3.18 — 2026-12-29
+
+**按 12-28~29 真实运行态（186 条 usage / 135 次 routing）优化审核帧、空回复、缓存 AK 轮换与会话限流等待。**
+
+- 审核帧 `InferHub.ModelArts.81011.403` 在流式 `guardUpstreamStream` 路径补判 `isContentFilter` → `400 + kept`；此前误落 502，2 天造成 85 次 502 与 5 次无效换号重试。
+- `applyFrame` 只在 `content`/`reasoning_content`/`tool_calls` 非空时置 `sawContent`；只有 role/finish 的 200 流不再冒充成功（此前日志 45 次「0B 正文」）。
+- 目录/benefit/不可用/余额/用量/签到缓存键全部改稳定身份（`session_id` / `accountIdentityOf().id`），按 `until` 清理过期与超 64 槽；benefit 加进程内 inflight 去重。此前 AK 轮换把缓存撑到 32/66 键、828KB，58 次重复 claim+balance。
+- 会话限流（`TM.00001041`）在 `fallback=true` 时不再等 `[2,4,6,8,10]s`，立即透传 `429 + Retry-After` 让宿主换号；`sleep` 支持中断，取消立即 499 并移除 abort 监听；重建流式 Response 删除 `content-encoding`/`content-length`。
+- 续期稳健性：`auth.refresh` 两处 transient 分支改为 `throw signIn:"kept" + retryAfter:30`（不再误报 renewed 清 lapsed）；耐用账本/current 指针加 `rotation_seq` 代际，同 expiration 也不倒退；OfficeAce 续期写回加 CAS 避免覆盖宿主新代；OAuth pending 按 `ticketId` 校验归属；IDE/Desktop 登录补 `user_id=domain_id` 以稳定身份；签到账本按账号分文件。
+- manifest 补 `magpie.providers.codearts`、`files` 纳入 scripts/tests/CHANGELOG；清理 15 处 U+FFFD 乱码；check 增 4 条卫生断言。
+- 新增 `tests/optimization-0318.test.mjs` 9 条回归；全量 **157/157 通过**，check **62 assertions OK**。
+
 ## 0.3.17 — 2026-12-29
 
 **修复「刷新账本被旧凭据/救援结果倒退」与「400 TM.00001041 被显示成额度用尽」。**

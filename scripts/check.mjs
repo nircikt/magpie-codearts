@@ -19,6 +19,8 @@ ok(pkg.main === pkg.exports, "main === exports")
 ok(typeof pkg.magpie?.name === "string" && pkg.magpie.name.length > 0, "magpie.name 显示名")
 ok(/^data:image\//.test(pkg.magpie?.icon ?? ""), "icon 是 data URI")
 ok(pkg.magpie?.maxConcurrency >= 1, "maxConcurrency 声明")
+ok(pkg.magpie?.providers?.codearts?.id === "codearts" && pkg.magpie.providers.codearts.name === "CodeArts", "magpie.providers.codearts 声明")
+ok(pkg.files?.includes("scripts") && pkg.files?.includes("tests") && pkg.files?.includes("CHANGELOG.md"), "files 含 scripts/tests/CHANGELOG")
 
 // 单工厂导出（多导出会被当第二个插件）
 const factories = Object.entries(mod).filter(([, v]) => typeof v === "function")
@@ -66,6 +68,7 @@ for (const f of files) {
   const s = readFileSync(f, "utf8")
   ok(!/C:\\Users\\|D:\\DSH|\/Users\/[a-z]/i.test(s), `无本机路径 ${f}`)
   ok(!/sk-[A-Za-z0-9]{20,}|AKID[A-Za-z0-9]{16,}/.test(s), `无真 token ${f}`)
+  ok(!s.includes("\uFFFD"), `无 U+FFFD 乱码 ${f}`)
 }
 const idx = readFileSync(join(root, "index.mjs"), "utf8")
 const refreshBody = idx.slice(idx.indexOf("async refresh("), idx.indexOf("methods:"))
