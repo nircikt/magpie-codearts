@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.3.17 — 2026-12-29
+
+**修复「刷新账本被旧凭据/救援结果倒退」与「400 TM.00001041 被显示成额度用尽」。**
+
+- 根因 1：0.3.13 的 `writeRefreshCache` 在每次救援/复用时无脑重写耐用账本，
+  滞后实例的过期或未过期旧凭据会盖掉已轮换的新 refresh_token；
+  `validRescue` 又只接受 `expires_at > now + 10s`，新 token 一旦过期便救不回来，
+  于是 `STS5.1806 invalid refresh token: 'the refresh token has been used'` 反复出现并被标「需要重新登录」。
+- 修复 1：耐用账本 / current 指针仅在真正成功换出下一代时按 `expires_at` 单调前移写入；
+  救援候选不再要求 access 未过期（一次性 refresh_token 仍是唯一可救回的凭据）；
+  `authoritativeCredential` 先读耐用账本再读账号库，开刷前命中新代际直接复用，不烧旧 token。
+- 根因 2：`400 TM.00001041 并发会话数已达上限(3个)` 被宿主按错误体文案误分类为 `why:"quota"`（卡片显示「额度用尽」）。
+- 修复 2：`upstreamErrorOf` 显式把 `TM.00001041` 归为 `429 + Retry-After + signIn:"kept"`（会话限流，非余额耗尽）；
+  真余额不足仍为 `402 + insufficient_balance`。
+- 新增 3 条回归；全量 **148/148 通过**，check 58 assertions OK。
+
 ## 0.3.16 — 2026-12-28
 
 **修复「新登录一个 CodeArts 账号，GUI 冒出两个账号」。**

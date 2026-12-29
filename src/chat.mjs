@@ -5,6 +5,7 @@ import { CHAT_API_BASE } from "./api.mjs"
 import {
   CHAT_USER_AGENT,
   GATEWAY_REFUSED_RE,
+  SESSION_LIMIT_CODE,
   SESSION_LIMIT_RE,
   TRACE_QUEUE_URL,
   fallbackRequested,
@@ -609,7 +610,12 @@ export function isContentFilter(text) {
 /** 余额/积分耗尽：网关按错误体文案分类，必须带「余额不足/耗尽」这类词，
  *  否则会被当普通 429 指数重试放大成 30–50s 挂死（skill A3）。 */
 export function isBrokeError(text) {
-  return /余额不足|积分不足|积分已耗尽|额度不足|insufficient (balance|credit|quota)|quota (exhausted|exceeded)|arrears|欠费/i.test(String(text ?? ""))
+  return /余额不足|积分不足|积分已耗尽|额度不足|额度用尽|insufficient (balance|credit|quota)|quota (exhausted|exceeded)|arrears|欠费/i.test(String(text ?? ""))
+}
+
+/** 会话并发上限：上游返回 400 TM.00001041，宿主按错误文案分类时不能落到「额度用尽」。 */
+export function isSessionLimitError(text) {
+  return SESSION_LIMIT_RE.test(String(text ?? ""))
 }
 
 /**
@@ -630,6 +636,15 @@ export function upstreamErrorOf(status, text, { retryAfter } = {}) {
       status: 400,
       signIn: "kept",
       diag: { kind: "content_filter", vendorCode: "InferHub.ModelArts.81011" },
+    })
+  }
+  if (isSessionLimitError(raw)) {
+    const sec = Number(retryAfter)
+    return Object.assign(new Error(`CodeArts 并发会话数已达上限（3个），请稍后重试或关闭其他会话${detail}`), {
+      status: 429,
+      signIn: "kept",
+      retryAfter: Number.isFinite(sec) && sec > 0 ? Math.ceil(sec) : 5,
+      diag: { kind: "session_limit", vendorCode: SESSION_LIMIT_CODE },
     })
   }
   if (isBrokeError(raw)) {

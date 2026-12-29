@@ -162,3 +162,40 @@ test("auth.refresh 对死 token 抛 kept 错误（不返回 kept 对象，避免
     await assert.rejects(plugin.auth.refresh(record), (e) => e.signIn === "kept" && e.code === "CODEARTS_DEAD_TOKEN")
   })
 })
+
+test("救援/复用绝不倒写耐用账本；过期账本仍可救回，开刷前命中直接复用", async (t) => {
+  await withTempEnv(t, async ({ config }) => {
+    const { refreshOnce } = await import("../src/auth.mjs")
+    const { createHash } = await import("node:crypto")
+    const { readFileSync } = await import("node:fs")
+    const old = makeCred()
+    const durable = join(config, `codearts-credential-${createHash("sha256").update(old.session_id).digest("hex").slice(0, 24)}.json`)
+    const fresh = makeCred({
+      access_key_id: "AK-NEW",
+      security_token: "NEW",
+      refresh_token: "rotated-R2",
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    })
+    writeFileSync(durable, JSON.stringify({ at: Date.now(), cred: fresh }))
+    let calls = 0
+    // 1) 旧 token 已轮换、账本里有新代际：开刷前直接复用，零 STS 调用，账本不被旧值覆盖
+    const first = await refreshOnce(old, { fetcher: async () => { calls++; return stsUsed()() } })
+    assert.equal(calls, 0)
+    assert.equal(first.cred.security_token, "NEW")
+    // 手工写一个同代缓存，验证 2) 里确实清掉缓存并走救援
+    const { readdirSync } = await import("node:fs")
+    const cache = join(config, "..", "cache")
+    writeFileSync(join(cache, "codearts-current-probe.json"), JSON.stringify({ at: Date.now(), cred: fresh }))
+
+    // 2) 账本已过期：旧 token 遇 STS5.1806 仍能从账本救回，且不倒写账本
+    //    清掉缓存里的同代凭据，强制走救援路径（与缓存目录被清的现场一致）
+    for (const name of readdirSync(cache)) {
+      if (name.startsWith("codearts-")) unlinkSync(join(cache, name))
+    }
+    const expired = new Date(Date.now() - 60_000).toISOString()
+    writeFileSync(durable, JSON.stringify({ at: Date.now(), cred: { ...fresh, expires_at: expired } }))
+    const rescued = await refreshOnce(old, { fetcher: stsUsed() })
+    assert.equal(rescued.cred.refresh_token, "rotated-R2")
+    assert.equal(JSON.parse(readFileSync(durable, "utf8")).cred.expires_at, expired)
+  })
+})

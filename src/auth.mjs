@@ -1,10 +1,10 @@
 // src/auth.mjs —— 凭据形状、STS 刷新、账号身份（自研实现）
 import { createHash } from "node:crypto"
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { b64Json, firstOf, sleep } from "./util.mjs"
-import { generateDpopKeyPair, keyPairFromStoredJwk, signDpopJws, sha256Hex } from "./crypto.mjs"
+import { keyPairFromStoredJwk, signDpopJws, sha256Hex } from "./crypto.mjs"
 import { utf8 } from "./util.mjs"
 
 /** STS token 端点与 OAuth 客户端常量（厂商协议）。 */
@@ -267,17 +267,17 @@ function stableKeyOf(cred) {
   return String(cred?.session_id || accountIdentityOf(cred).id || cred?.access_key_id || "")
 }
 
-function writeNewerPointer(path, cred) {
+function writeNewerPointer(path, cred, inputCred) {
   const prev = readJsonSafe(path)?.cred
-  const prevExp = Date.parse(String(prev?.expires_at ?? ""))
-  const nextExp = Date.parse(String(cred?.expires_at ?? ""))
-  if (prev && Number.isFinite(prevExp) && (!Number.isFinite(nextExp) || nextExp < prevExp)) return
+  if (!newerRescueCandidate(cred, prev, inputCred)) return
+  mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
   writeFileSync(tmp, JSON.stringify({ at: Date.now(), cred }), { mode: 0o600 })
   renameSync(tmp, path)
 }
 
-function writeRefreshCache(path, cred) {
+/** 只有成功换出下一代时写刷新缓存与耐用账本；救援/复用绝不写回。 */
+function writeRefreshCache(path, cred, inputCred) {
   try {
     mkdirSync(dirname(path), { recursive: true })
     const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
@@ -286,7 +286,7 @@ function writeRefreshCache(path, cred) {
     const stable = stableKeyOf(cred)
     if (stable) {
       const cur = join(dirname(path), `codearts-current-${refreshKeyOf(stable)}.json`)
-      writeNewerPointer(cur, cred)
+      writeNewerPointer(cur, cred, inputCred)
     }
   } catch {
     // 缓存写不进去只是少一次复用，不影响刷新本身
@@ -296,10 +296,10 @@ function writeRefreshCache(path, cred) {
   if (stable) {
     const durable = join(durableDirOf(), `codearts-credential-${refreshKeyOf(stable)}.json`)
     const prev = readJsonSafe(durable)?.cred
-    const prevExp = Date.parse(String(prev?.expires_at ?? ""))
-    const nextExp = Date.parse(String(cred?.expires_at ?? ""))
-    if (!prev || (Number.isFinite(nextExp) && (!Number.isFinite(prevExp) || nextExp >= prevExp))) {
-      writeJsonAtomic(durable, { at: Date.now(), cred })
+    if (newerRescueCandidate(cred, prev, inputCred)) {
+      if (!writeJsonAtomic(durable, { at: Date.now(), cred })) {
+        throw new Error(`CodeArts 耐用救援账本写入失败: ${durable}`)
+      }
     }
   }
 }
@@ -338,16 +338,36 @@ function authStateFiles() {
   return files
 }
 
+function expiryOf(c) {
+  const exp = Date.parse(String(c?.expires_at ?? ""))
+  return Number.isFinite(exp) ? exp : -Infinity
+}
+
+/** 只有真正成功换出下一代、且 expiry 单调更新时才写救援账本。 */
+function newerRescueCandidate(c, prev, inputCred) {
+  if (!c?.security_token || !newerRescue(c, inputCred)) return false
+  if (!prev) return true
+  if (prev.security_token === c.security_token) return false
+  const cExp = expiryOf(c)
+  const prevExp = expiryOf(prev)
+  return cExp > prevExp
+}
+
+/** 救援候选须同账号且安全令牌已变化；允许已过期的 access（refresh_token 仍可用）。 */
+function newerRescue(c, cred) {
+  return c?.security_token &&
+    c.security_token !== cred.security_token &&
+    (c.session_id || accountIdentityOf(c).id || c.access_key_id) === stableKeyOf(cred)
+}
+
 function validRescue(c, cred) {
-  if (!c?.security_token || c.security_token === cred.security_token) return false
-  const exp = Date.parse(String(c.expires_at ?? ""))
-  return Number.isFinite(exp) && exp > Date.now() + 10_000
+  return newerRescue(c, cred)
 }
 
 function newerOf(a, b) {
   if (!a) return b
   if (!b) return a
-  return Date.parse(String(b.expires_at ?? "")) > Date.parse(String(a.expires_at ?? "")) ? b : a
+  return expiryOf(b) > expiryOf(a) ? b : a
 }
 
 /** 滞后实例救援：旧 token 被判死时，从耐用账本 / 缓存 / 账号库（含备份）找同账号最新凭据。 */
@@ -376,6 +396,11 @@ function rescueCurrent(cred) {
 function authoritativeCredential(cred) {
   const stable = stableKeyOf(cred)
   if (!stable) return null
+  const key = refreshKeyOf(stable)
+  const durable = readJsonSafe(join(durableDirOf(), `codearts-credential-${key}.json`))?.cred
+  if (durable && stableKeyOf(durable) === stable && validRescue(durable, cred)) {
+    return durable
+  }
   let best = null
   for (const file of authStateFiles()) {
     const j = readJsonSafe(file)
@@ -559,7 +584,9 @@ export async function refreshOnce(cred, { fetcher = fetch, waitMs = REFRESH_WAIT
         throw e
       }
       clearDead(token)
-      writeRefreshCache(cachePath, next)
+      // 只有在真正成功换出下一代时才写账本；救援/缓存命中绝不写，
+      // 否则滞后实例会把已轮换的新凭据倒退成旧 token 并反复烧死。
+      writeRefreshCache(cachePath, next, cred)
       return { cred: next, reused: false }
     } finally {
       releaseOwnedLock(lockPath, lockToken)

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { sendChat, reshapeChatBody, vendorErrorOf, guardUpstreamStream } from "../src/chat.mjs"
+import { sendChat, reshapeChatBody, vendorErrorOf, guardUpstreamStream, isBrokeError, upstreamErrorOf } from "../src/chat.mjs"
 
 const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
 
@@ -43,6 +43,20 @@ test("会话占满（TM.00001041）自动退避重试，随后成功", async () 
   const json = await res.json()
   assert.equal(json.choices[0].message.content, "收到")
   assert.equal(calls, 3, "两次占满 + 一次成功")
+})
+
+test("TM.00001041 映射为 429 会话限流，不误判额度用尽；真余额不足才归 402", () => {
+  const raw = '{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)，请关闭部分会话后重试。"}'
+  assert.equal(isBrokeError(raw), false)
+  const err = upstreamErrorOf(400, raw)
+  assert.equal(err.status, 429)
+  assert.equal(err.signIn, "kept")
+  assert.equal(err.retryAfter, 5)
+  assert.equal(err.diag.kind, "session_limit")
+  assert.match(err.message, /并发会话数已达上限/)
+  const broke = upstreamErrorOf(400, '{"error_msg":"额度用尽"}')
+  assert.equal(broke.status, 402)
+  assert.equal(broke.diag.kind, "insufficient_balance")
 })
 
 test("非会话类错误不重试，直接抛出", async () => {
